@@ -353,10 +353,10 @@ globalThis.tailwind.config = {
             <header class="flex items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-gutter-xs">
                 <h2 class="font-headline text-title-md text-light-on-surface">
-                  1. Cargar factura XML de proveedor
+                 Cargar factura XML de proveedor
                 </h2>
                 <p class="font-body text-body-sm text-light-on-surface-variant">
-                  Solo archivos <span class="font-mono text-mono-sm">.xml</span> hasta 2 MB. Validación contra <span class="font-mono text-mono-sm">factura.xsd</span>.
+                  Solo archivos <span class="font-mono text-mono-sm">.xml</span> hasta 2 MB.
                 </p>
               </div>
               <span class="material-symbols-outlined text-light-primary text-headline-md" aria-hidden="true">upload_file</span>
@@ -368,14 +368,14 @@ globalThis.tailwind.config = {
                 Seleccionar archivo XML del equipo
               </span>
               <span class="font-body text-body-sm text-light-on-surface-variant">
-                Se almacenará en <span class="font-mono text-mono-sm">/output/uploads</span> y se transformará a JSON
+                Se almacenará en el equipo y se transformará a JSON
               </span>
               <input id="archivo_xml" name="archivo_xml" type="file" accept=".xml,text/xml" class="sr-only">
             </label>
           </div>
 
           <div class="flex items-center justify-between gap-gutter-md pt-gutter-sm border-t border-light-outline-variant">
-            <span class="font-mono text-mono-sm text-light-on-surface-variant">POST multipart/form-data</span>
+            
             <button id="btn-procesar-xml" type="submit" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-state-change ease-state-change">
               <span class="material-symbols-outlined text-title-md" aria-hidden="true">check_circle</span>
               <span>Validar y Procesar</span>
@@ -389,10 +389,10 @@ globalThis.tailwind.config = {
             <header class="flex items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-gutter-xs">
                 <h2 class="font-headline text-title-md text-light-on-surface">
-                  2. Pruebas rápidas (casos válidos, inválidos, límite y seguridad)
+                  Pruebas rápidas de posibles casos
                 </h2>
                 <p class="font-body text-body-sm text-light-on-surface-variant">
-                  Ejecute presets XML de <span class="font-mono text-mono-sm">/data/</span> para inspeccionar la respuesta del procesador y la exportación a JSON.
+                  Ejecute los presets XML de para inspeccionar la respuesta del procesador y la exportación a JSON.
                 </p>
               </div>
               <span class="material-symbols-outlined text-light-secondary text-headline-md" aria-hidden="true">science</span>
@@ -404,7 +404,7 @@ globalThis.tailwind.config = {
                 <div class="flex flex-wrap items-center gap-gutter-sm">
                   <button type="submit" name="prueba_preset" value="valida" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success-container text-on-success-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">task_alt</span>
-                    <span>XML Válido (factura_valida)</span>
+                    <span>XML Válido </span>
                   </button>
                   <button type="submit" name="prueba_preset" value="firmada" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success-container text-on-success-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">verified_user</span>
@@ -412,15 +412,15 @@ globalThis.tailwind.config = {
                   </button>
                   <button type="submit" name="prueba_preset" value="limite" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-warning-container text-on-warning-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">tune</span>
-                    <span>Caso Límite (mínimo)</span>
+                    <span>Caso Límite </span>
                   </button>
                   <button type="submit" name="prueba_preset" value="invalida" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-light-error-container text-light-on-error-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">error</span>
-                    <span>XML Inválido (XSD)</span>
+                    <span>XML Inválido </span>
                   </button>
                   <button type="submit" name="prueba_preset" value="inconsistente" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-light-error-container text-light-on-error-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">calculate</span>
-                    <span>XML Inconsistente (Totales)</span>
+                    <span>XML Inconsistente </span>
                   </button>
                   <button type="submit" name="prueba_preset" value="xxe" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-light-error-container text-light-on-error-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">shield</span>
@@ -493,11 +493,9 @@ globalThis.tailwind.config = {
         <header class="flex flex-wrap items-center justify-between gap-gutter-md">
           <div class="flex flex-col gap-gutter-xs">
             <h2 class="font-headline text-headline-md text-light-on-surface">
-              3. Consultas en MySQL (Relacional + Datos Semiestructurados JSON)
+              Facturas Registradas
             </h2>
-            <p class="font-body text-body-sm text-light-on-surface-variant">
-              Filtre por columnas relacionales o consulte nodos JSON mediante <span class="font-mono text-mono-sm">JSON_EXTRACT</span> y <span class="font-mono text-mono-sm">JSON_CONTAINS</span>.
-            </p>
+            
           </div>
           <?php $totalFacturas = count($facturasRegistradas); ?>
           <span class="font-mono text-mono-sm text-light-on-surface-variant">
@@ -515,7 +513,7 @@ globalThis.tailwind.config = {
           <?php endif; ?>
 
           <label class="md:col-span-3 flex flex-col gap-gutter-xs">
-            <span class="font-body text-label-md text-light-on-surface">Moneda (Relacional)</span>
+            <span class="font-body text-label-md text-light-on-surface">Moneda</span>
             <select name="moneda" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
               <option value="">Todas</option>
               <option value="USD" <?= $filtroMoneda === 'USD' ? 'selected' : '' ?>>USD</option>
@@ -525,7 +523,7 @@ globalThis.tailwind.config = {
           </label>
 
           <label class="md:col-span-3 flex flex-col gap-gutter-xs">
-            <span class="font-body text-label-md text-light-on-surface">Firma Electrónica ($.tiene_firma)</span>
+            <span class="font-body text-label-md text-light-on-surface">Firma Electrónica</span>
             <select name="firma" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
               <option value="">Todas</option>
               <option value="1" <?= $filtroFirma === '1' ? 'selected' : '' ?>>Solo firmadas</option>
@@ -534,7 +532,7 @@ globalThis.tailwind.config = {
           </label>
 
           <label class="md:col-span-3 flex flex-col gap-gutter-xs">
-            <span class="font-body text-label-md text-light-on-surface">Código Producto (JSON_CONTAINS)</span>
+            <span class="font-body text-label-md text-light-on-surface">Código de Producto </span>
             <input name="codigo" type="text" value="<?= e($filtroCodigo) ?>" placeholder="Ej: ELEC-101" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
           </label>
 
@@ -622,7 +620,7 @@ globalThis.tailwind.config = {
             <div class="flex flex-wrap items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-gutter-xs">
                 <h3 class="font-headline text-title-md text-light-on-surface">
-                  Detalle de Factura <?= e($fac['numero_factura']) ?> (JOIN + JSON decodificado)
+                  Detalle de Factura <?= e($fac['numero_factura']) ?> 
                 </h3>
                 <p class="font-body text-body-sm text-light-on-surface-variant">
                   <strong>Receptor:</strong> <?= e($fac['receptor_nombre']) ?> (<?= e($fac['receptor_rif']) ?>) —
@@ -684,7 +682,7 @@ globalThis.tailwind.config = {
 
             <div class="flex flex-col gap-gutter-xs">
               <span class="font-body text-label-md text-light-on-surface-variant">
-                Columna JSON <span class="font-mono text-mono-sm text-light-on-surface">datos_adicionales</span> en MySQL
+                Columna JSON 
               </span>
               <pre class="bg-light-inverse-surface text-light-inverse-on-surface font-mono text-mono-sm p-gutter-lg rounded overflow-x-auto"><?= e(json_encode($fac['datos_adicionales_decodificados'], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) ?></pre>
             </div>
@@ -698,7 +696,7 @@ globalThis.tailwind.config = {
         <article class="lg:col-span-7 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
           <header class="flex flex-col gap-gutter-xs">
             <h2 class="font-headline text-title-md text-light-on-surface">
-              4. Consulta Agregada por Proveedor y Moneda (GROUP BY)
+              Consulta de Proveedor y Moneda 
             </h2>
             <p class="font-body text-body-sm text-light-on-surface-variant">
               Consolidado de facturación agrupado por RIF, razón social y divisa.
@@ -749,7 +747,7 @@ globalThis.tailwind.config = {
         <article class="lg:col-span-5 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
           <header class="flex flex-col gap-gutter-xs">
             <h2 class="font-headline text-title-md text-light-on-surface">
-              5. Búsqueda Semiestructurada en Metadatos JSON
+              Búsqueda en JSON
             </h2>
             <p class="font-body text-body-sm text-light-on-surface-variant">
               Consulta directa sobre claves internas de la columna JSON.
@@ -768,7 +766,7 @@ globalThis.tailwind.config = {
             <?php endif; ?>
 
             <label class="flex flex-col gap-gutter-xs">
-              <span class="font-body text-label-md text-light-on-surface">Algoritmo de firma ($.firma_electronica.algoritmo)</span>
+              <span class="font-body text-label-md text-light-on-surface">Busqueda por firma </span>
               <div class="relative flex items-center">
                 <span class="material-symbols-outlined absolute left-gutter-md text-light-on-surface-variant text-title-md pointer-events-none" aria-hidden="true">key</span>
                 <input name="algoritmo" type="text" value="<?= e($filtroAlgoritmo) ?>" placeholder="Ej: RSA-SHA256" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest pl-10 pr-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
@@ -776,7 +774,7 @@ globalThis.tailwind.config = {
             </label>
 
             <label class="flex flex-col gap-gutter-xs">
-              <span class="font-body text-label-md text-light-on-surface">Descripción proveedor ($.proveedor_descripcion)</span>
+              <span class="font-body text-label-md text-light-on-surface">Busqueda por descripción de proveedor </span>
               <input name="desc_prov" type="text" value="<?= e($filtroDescProv) ?>" placeholder="Ej: electrodomesticos" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
             </label>
 

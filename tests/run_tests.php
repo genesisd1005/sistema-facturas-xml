@@ -81,10 +81,10 @@ assertTrue(
 );
 
 // Caso de seguridad XXE / DOCTYPE
-$resXxe = $processor->procesar($rootDir . '/data/factura_invalida.xml', $outputDir);
+$resXxe = $processor->procesar($rootDir . '/data/factura_xxe_invalida.xml', $outputDir);
 assertTrue(
     $resXxe['exito'] === false && str_contains($resXxe['mensaje'] ?? '', 'seguridad'),
-    '6. Bloqueo de ataque XML externo / XXE (factura_invalida.xml)',
+    '6. Bloqueo de ataque XML externo / XXE (factura_xxe_invalida.xml)',
     $resXxe['mensaje'] ?? ''
 );
 
