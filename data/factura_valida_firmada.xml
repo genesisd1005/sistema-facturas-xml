@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<factura>
+    <metadatos>
+        <numeroDeFactura>FAC-2026-0052</numeroDeFactura>
+        <fechaDeEmision>2026-12-07</fechaDeEmision>
+        <moneda>USD</moneda>
+    </metadatos>
+
+    <proveedor>
+        <nombre>Suministros Tecnologicos Guayana C.A.</nombre>
+        <ubicacion>Av. Antonio de Berrios, San Felix, Bolivar</ubicacion>
+        <rif>J-41234567-8</rif>
+        <descripcion>Proveedor de equipos y soporte tecnico</descripcion>
+    </proveedor>
+
+    <receptor>
+        <nombre>Inversiones del Sur C.A.</nombre>
+        <rif>J-30987654-2</rif>
+        <ubicacion>Alta Vista, Puerto Ordaz, Bolivar</ubicacion>
+    </receptor>
+
+    <operaciones>
+        <operacion>
+            <codigo>PROD-001</codigo>
+            <nombreProducto>Cable HDMI 2.1</nombreProducto>
+            <cantidad>2</cantidad>
+            <descripcion>2 metros mallado</descripcion>
+            <precioUnidad>15.00</precioUnidad>
+            <totalLinea>30.00</totalLinea>
+        </operacion>
+        <operacion>
+            <codigo>SERV-002</codigo>
+            <nombreProducto>Mantenimiento preventivo</nombreProducto>
+            <cantidad>1</cantidad>
+            <precioUnidad>45.00</precioUnidad>
+            <totalLinea>45.00</totalLinea>
+        </operacion>
+    </operaciones>
+
+    <totales>
+        <subtotal>75.00</subtotal>
+        <descuento>0.00</descuento>
+        <ivaPorcentaje>16.00</ivaPorcentaje>
+        <iva>12.00</iva>
+        <total>87.00</total>
+    </totales>
+
+    <firmaElectronica>
+        <algoritmo>RSA-SHA256</algoritmo>
+        <hashDocumento>a3f5c9e1b2d47890123456789abcdef0123456789abcdef0123456789abcdef0</hashDocumento>
+        <selloDigital>U2VsbG9EaWdpdGFsRGVQcnVlYmExMjM0NTY=</selloDigital>
+        <firmadoPor>Suministros Tecnologicos Guayana C.A.</firmadoPor>
+        <fechaFirma>2026-12-07T10:15:00-04:00</fechaFirma>
+    </firmaElectronica>
+</factura>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<factura>
+    <metadatos>
+        <numeroDeFactura>FAC-2026-INC-01</numeroDeFactura>
+        <fechaDeEmision>2026-12-08</fechaDeEmision>
+        <moneda>USD</moneda>
+    </metadatos>
+
+    <proveedor>
+        <nombre>Distribuidora Inconsistente C.A.</nombre>
+        <ubicacion>Puerto Ordaz, Bolivar</ubicacion>
+        <rif>J-40123456-7</rif>
+    </proveedor>
+
+    <receptor>
+        <nombre>Electrodomesticos Guayana</nombre>
+        <rif>J-30987654-3</rif>
+        <ubicacion>Upata, Bolivar</ubicacion>
+    </receptor>
+
+    <operaciones>
+        <operacion>
+            <codigo>ELEC-500</codigo>
+            <nombreProducto>Televisor 50 pulgadas</nombreProducto>
+            <cantidad>2</cantidad>
+            <precioUnidad>300.00</precioUnidad>
+            <totalLinea>500.00</totalLinea>
+        </operacion>
+    </operaciones>
+
+    <totales>
+        <subtotal>600.00</subtotal>
+        <descuento>0.00</descuento>
+        <ivaPorcentaje>16.00</ivaPorcentaje>
+        <iva>96.00</iva>
+        <total>650.00</total>
+    </totales>
+</factura>

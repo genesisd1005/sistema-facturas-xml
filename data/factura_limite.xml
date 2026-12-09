@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<factura>
+    <metadatos>
+        <numeroDeFactura>FAC-2026-LIM-01</numeroDeFactura>
+        <fechaDeEmision>2026-12-08</fechaDeEmision>
+        <moneda>EUR</moneda>
+    </metadatos>
+
+    <proveedor>
+        <nombre>Micro Servicios Express</nombre>
+        <ubicacion>Caroni, Bolivar</ubicacion>
+        <rif>V-12345678-9</rif>
+    </proveedor>
+
+    <receptor>
+        <nombre>Comercial Minima C.A.</nombre>
+        <rif>G-20000001-0</rif>
+        <ubicacion>San Felix, Bolivar</ubicacion>
+    </receptor>
+
+    <operaciones>
+        <operacion>
+            <codigo>MIN-001</codigo>
+            <nombreProducto>Ajuste de centimo</nombreProducto>
+            <cantidad>1</cantidad>
+            <precioUnidad>0.01</precioUnidad>
+            <totalLinea>0.01</totalLinea>
+        </operacion>
+    </operaciones>
+
+    <totales>
+        <subtotal>0.01</subtotal>
+        <descuento>0.00</descuento>
+        <ivaPorcentaje>0.00</ivaPorcentaje>
+        <iva>0.00</iva>
+        <total>0.01</total>
+    </totales>
+</factura>
