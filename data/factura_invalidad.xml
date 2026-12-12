@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<factura>
+    <metadatos>
+        <numeroDeFactura>FAC-ERR-XSD-01</numeroDeFactura>
+        <fechaDeEmision>2026-12-11</fechaDeEmision>
+        <moneda>BTC</moneda>
+    </metadatos>
+    <proveedor>
+        <nombre>Proveedor Formato Inválido</nombre>
+        <ubicacion>Puerto Ordaz</ubicacion>
+        <rif>J409998881</rif>
+    </proveedor>
+    <receptor>
+        <nombre>Corporación Receptora Autorizada S.A.</nombre>
+        <rif>J-12345678-9</rif>
+    </receptor>
+    <operaciones>
+        <operacion>
+            <codigo>ERR-01</codigo>
+            <nombreProducto>Producto de Prueba XSD</nombreProducto>
+            <cantidad>1</cantidad>
+            <precioUnidad>100.00</precioUnidad>
+            <totalLinea>100.00</totalLinea>
+        </operacion>
+    </operaciones>
+    <totales>
+        <subtotal>100.00</subtotal>
+        <ivaPorcentaje>16.00</ivaPorcentaje>
+        <iva>16.00</iva>
+        <total>116.00</total>
+    </totales>
+    <firmaElectronica>
+        <hashDocumento>12345abc</hashDocumento>
+        <selloDigital>U2VsbG8=</selloDigital>
+        <firmadoPor>Proveedor Formato Inválido</firmadoPor>
+        <fechaFirma>2026-12-11T13:00:00</fechaFirma>
+    </firmaElectronica>
+</factura>

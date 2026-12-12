@@ -25,16 +25,22 @@
     <xs:simpleType name="TextoNoVacio">
         <xs:restriction base="xs:string">
             <xs:minLength value="1"/>
+            <xs:pattern value=".*\S.*"/>
         </xs:restriction>
     </xs:simpleType>
 
-    
+    <!-- Hash SHA-256 hexadecimal exacto (64 caracteres) -->
     <xs:simpleType name="TipoHashSHA256">
         <xs:restriction base="xs:string">
             <xs:pattern value="[0-9a-fA-F]{64}"/>
         </xs:restriction>
     </xs:simpleType>
 
+    <xs:simpleType name="Base64NoVacio">
+        <xs:restriction base="xs:base64Binary">
+            <xs:minLength value="1"/>
+        </xs:restriction>
+    </xs:simpleType>
     
     <xs:element name="factura">
         <xs:complexType>
@@ -73,7 +79,7 @@
                         <xs:sequence>
                             <xs:element name="nombre" type="TextoNoVacio"/>
                             <xs:element name="rif" type="TipoRif"/>
-                            <xs:element name="ubicacion" type="TextoNoVacio"/>
+                            <xs:element name="ubicacion" type="TextoNoVacio" minOccurs="0"/>
                         </xs:sequence>
                     </xs:complexType>
                 </xs:element>
@@ -101,7 +107,7 @@
                     <xs:complexType>
                         <xs:sequence>
                             <xs:element name="subtotal" type="MontoPositivo"/>
-                            <xs:element name="descuento" type="MontoNoNegativo"/>
+                            <xs:element name="descuento" type="MontoNoNegativo" minOccurs="0"/>
                             <xs:element name="ivaPorcentaje" type="MontoNoNegativo"/>
                             <xs:element name="iva" type="MontoNoNegativo"/>
                             <xs:element name="total" type="MontoPositivo"/>
@@ -109,13 +115,13 @@
                     </xs:complexType>
                 </xs:element>
 
-                <xs:element name="firmaElectronica" minOccurs="0">
+                <xs:element name="firmaElectronica" >
                     <xs:complexType>
                         <xs:sequence>
-                            <xs:element name="algoritmo" type="xs:string"/>
+                            <xs:element name="algoritmo" type="TextoNoVacio" minOccurs="0"/>
                             <xs:element name="hashDocumento" type="TipoHashSHA256"/>
-                            <xs:element name="selloDigital" type="xs:base64Binary"/>
-                            <xs:element name="firmadoPor" type="xs:string"/>
+                            <xs:element name="selloDigital" type="Base64NoVacio"/>
+                            <xs:element name="firmadoPor" type="TextoNoVacio"/>
                             <xs:element name="fechaFirma" type="xs:dateTime"/>
                         </xs:sequence>
                     </xs:complexType>

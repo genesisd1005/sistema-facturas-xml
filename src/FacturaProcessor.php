@@ -1,656 +1,449 @@
 <?php
+declare(strict_types=1);
 
-require_once __DIR__ . '/../config/database.php';
+namespace FacturacionB2B;
+
+use DOMDocument;
+use LibXMLError;
+use PDO;
+use PDOException;
+use RuntimeException;
+use SimpleXMLElement;
 
 class FacturaProcessor
 {
-    private const MAX_XML_BYTES = 2097152; 
+    private const MAX_XML_BYTES = 2097152; // 2 MB máximo
 
-    private string $xsdPath;
     private PDO $pdo;
+    private string $rutaXsd;
+    private string $rifEmpresaReceptora;
 
-    public function __construct(string $xsdPath, ?PDO $pdo = null)
+    public function __construct(PDO $pdo, string $rutaXsd, string $rifEmpresaReceptora)
     {
-        $this->xsdPath = $xsdPath;
-        $this->pdo = $pdo ?? Database::getConnection();
+        $this->pdo = $pdo;
+        $this->rutaXsd = $rutaXsd;
+        $this->rifEmpresaReceptora = strtoupper(trim($rifEmpresaReceptora));
+
+        if ($this->rifEmpresaReceptora === '') {
+            throw new RuntimeException('RIF_EMPRESA_RECEPTORA no está configurado en .env.');
+        }
+
+        if (!is_file($this->rutaXsd) || !is_readable($this->rutaXsd)) {
+            throw new RuntimeException("No se encontró el esquema XSD en: {$this->rutaXsd}");
+        }
     }
 
-    // Valida un XML de factura 
+    public static function crearConexionMySQL(): PDO
+    {
+        $host = $_ENV['DB_HOST'] ?? '127.0.0.1';
+        $port = $_ENV['DB_PORT'] ?? '3306';
+        $db   = $_ENV['DB_NAME'] ?? 'facturacion_electronica';
+        $user = $_ENV['DB_USER'] ?? 'root';
+        $pass = $_ENV['DB_PASS'] ?? '';
+
+        $dsn = "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
+
+        return new PDO($dsn, $user, $pass, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+        ]);
+    }
+
+    /**
+     * Valida archivo XML (tamaño, XXE, XSD, receptor, firma y aritmetica) y guarda en MySQL.
+     
+     */
+    public function procesarArchivoXml(string $rutaXml): array
+    {
+        if (!is_file($rutaXml) || !is_readable($rutaXml)) {
+            return $this->respuestaError(["No se puede leer el archivo XML: {$rutaXml}"]);
+        }
+
+        $tamano = filesize($rutaXml);
+        if ($tamano === false || $tamano === 0) {
+            return $this->respuestaError(['El archivo XML está vacío.']);
+        }
+        if ($tamano > self::MAX_XML_BYTES) {
+            return $this->respuestaError(['El archivo XML excede el tamaño máximo permitido (2 MB).']);
+        }
+
+        $contenidoXml = file_get_contents($rutaXml);
+        if ($contenidoXml === false || trim($contenidoXml) === '') {
+            return $this->respuestaError(['No fue posible leer el contenido del XML.']);
+        }
+
+        return $this->procesarXmlString($contenidoXml);
+    }
+
     
-    public function procesar(string $xmlPath, string $outputJsonDir): array
+    public function procesarXmlString(string $contenidoXml): array
     {
-        if (!is_file($xmlPath)) {
-            return ['exito' => false, 'mensaje' => 'Archivo XML no encontrado.'];
-        }
-
-        $size = filesize($xmlPath);
-        if ($size === false || $size === 0) {
-            return ['exito' => false, 'mensaje' => 'El archivo XML está vacío o no se pudo leer.'];
-        }
-        if ($size > self::MAX_XML_BYTES) {
-            return ['exito' => false, 'mensaje' => 'El archivo XML excede el tamaño máximo permitido (2 MB).'];
-        }
-
-        $rawXml = file_get_contents($xmlPath);
-        if ($rawXml === false || trim($rawXml) === '') {
-            return ['exito' => false, 'mensaje' => 'No fue posible leer el contenido del XML.'];
-        }
-
-        // Protección contra XXE 
-        if (preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $rawXml) === 1) {
-            return [
-                'exito'   => false,
-                'mensaje' => 'Documento RECHAZADO por seguridad: no se permiten declaraciones DOCTYPE ni entidades XML externas.',
-                'errores' => ['Se detectó una declaración DOCTYPE o ENTITY potencialmente insegura.'],
-            ];
-        }
-
-        // Validación XML contra XSD 
-        $prevUseErrors = libxml_use_internal_errors(true);
-        libxml_clear_errors();
-        libxml_set_external_entity_loader(static fn () => null);
-
-        try {
-            $dom = new DOMDocument();
-            $dom->resolveExternals = false;
-            $dom->substituteEntities = false;
-
-            if (!$dom->loadXML($rawXml, LIBXML_NONET | LIBXML_NOCDATA)) {
-                $errores = $this->obtenerErroresLibxml();
-                return [
-                    'exito'   => false,
-                    'mensaje' => 'Documento RECHAZADO: XML mal formado.',
-                    'errores' => $errores ?: ['Sintaxis XML inválida.'],
-                ];
-            }
-
-            $xsdSource = is_file($this->xsdPath) ? file_get_contents($this->xsdPath) : false;
-            if ($xsdSource === false) {
-                return [
-                    'exito'   => false,
-                    'mensaje' => 'No se pudo leer el esquema XSD de validación.',
-                ];
-            }
-
-            if (!$dom->schemaValidateSource($xsdSource)) {
-                $errores = $this->obtenerErroresLibxml();
-                return [
-                    'exito'   => false,
-                    'mensaje' => 'Documento RECHAZADO: No cumple con el esquema XSD.',
-                    'errores' => $errores,
-                ];
-            }
-
-            // Parseo
-            $xml = simplexml_load_string($rawXml, SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOCDATA);
-            if ($xml === false) {
-                $errores = $this->obtenerErroresLibxml();
-                return [
-                    'exito'   => false,
-                    'mensaje' => 'No se pudo interpretar el XML con SimpleXML.',
-                    'errores' => $errores,
-                ];
-            }
-        } finally {
-            libxml_set_external_entity_loader(null);
-            libxml_clear_errors();
-            libxml_use_internal_errors($prevUseErrors);
-        }
-
-        // Extracción de datos obligatorios y opcionales
-        $numFactura     = trim((string)$xml->metadatos->numeroDeFactura);
-        $fechaEmision   = trim((string)$xml->metadatos->fechaDeEmision);
-        $moneda         = trim((string)$xml->metadatos->moneda);
-
-        $rifProveedor   = trim((string)$xml->proveedor->rif);
-        $nombreProv     = trim((string)$xml->proveedor->nombre);
-        $ubicacionProv  = trim((string)$xml->proveedor->ubicacion);
-        $descProveedor  = isset($xml->proveedor->descripcion) ? trim((string)$xml->proveedor->descripcion) : '';
-        $descProveedor  = $descProveedor !== '' ? $descProveedor : null;
-
-        $rifReceptor    = trim((string)$xml->receptor->rif);
-        $nombreRecep    = trim((string)$xml->receptor->nombre);
-        $ubicacionRecep = trim((string)$xml->receptor->ubicacion);
-
-        $subtotal       = round((float)$xml->totales->subtotal, 2);
-        $descuento      = round((float)$xml->totales->descuento, 2);
-        $ivaPorcentaje  = round((float)$xml->totales->ivaPorcentaje, 2);
-        $iva            = round((float)$xml->totales->iva, 2);
-        $total          = round((float)$xml->totales->total, 2);
-
-        $firmaElectronica = null;
-        if (isset($xml->firmaElectronica)) {
-            $firmaElectronica = [
-                'algoritmo'      => trim((string)$xml->firmaElectronica->algoritmo),
-                'hash_documento' => trim((string)$xml->firmaElectronica->hashDocumento),
-                'sello_digital'  => trim((string)$xml->firmaElectronica->selloDigital),
-                'firmado_por'    => trim((string)$xml->firmaElectronica->firmadoPor),
-                'fecha_firma'    => trim((string)$xml->firmaElectronica->fechaFirma),
-            ];
-        }
-
-        // Validaciones de negocio o consistencia 
-        $erroresNegocio = $this->validarReglasNegocio($numFactura, $xml, $subtotal, $descuento, $ivaPorcentaje, $iva, $total);
-        if (!empty($erroresNegocio)) {
-            return [
-                'exito'   => false,
-                'mensaje' => 'Documento RECHAZADO: Incumple validaciones de negocio o consistencia.',
-                'errores' => $erroresNegocio,
-            ];
-        }
-
-        $itemsArray = [];
-        $codigosProductos = [];
-        $opsConDescripcion = 0;
-
-        foreach ($xml->operaciones->operacion as $op) {
-            $codigo       = trim((string)$op->codigo);
-            $nombreProd   = trim((string)$op->nombreProducto);
-            $descExtra    = isset($op->descripcion) ? trim((string)$op->descripcion) : '';
-            $descExtraVal = $descExtra !== '' ? $descExtra : null;
-            $cantidad     = (int)$op->cantidad;
-            $precioUnidad = round((float)$op->precioUnidad, 2);
-            $totalLinea   = round((float)$op->totalLinea, 2);
-
-            if ($descExtraVal !== null) {
-                $opsConDescripcion++;
-            }
-
-            $codigosProductos[] = $codigo;
-            $itemsArray[] = [
-                'codigo'          => $codigo,
-                'nombre_producto' => $nombreProd,
-                'descripcion'     => $descExtraVal,
-                'cantidad'        => $cantidad,
-                'precio_unitario' => $precioUnidad,
-                'total_linea'     => $totalLinea,
-            ];
-        }
-
-        $exportadoEn = date('c');
-        $datosAdicionales = [
-            'proveedor_descripcion'         => $descProveedor,
-            'tiene_firma'                   => $firmaElectronica !== null,
-            'firma_electronica'             => $firmaElectronica,
-            'cantidad_items'                => count($itemsArray),
-            'operaciones_con_descripcion'   => $opsConDescripcion,
-            'codigos_productos'             => array_values(array_unique($codigosProductos)),
-            'exportado_en'                  => $exportadoEn,
-        ];
-
-        // Persistencia híbrida en MySQL con Transacción
-        try {
-            $stmtExiste = $this->pdo->prepare('SELECT id FROM facturas WHERE numero_factura = :num LIMIT 1');
-            $stmtExiste->execute([':num' => $numFactura]);
-            if ($stmtExiste->fetchColumn() !== false) {
-                return [
-                    'exito'   => false,
-                    'mensaje' => "La factura $numFactura ya se encuentra registrada en la base de datos.",
-                    'errores' => ['Número de factura duplicado (violación de unicidad).'],
-                ];
-            }
-
-            $this->pdo->beginTransaction();
-
-            $stmt = $this->pdo->prepare("
-                INSERT INTO facturas (
-                    numero_factura, fecha_emision, moneda,
-                    proveedor_rif, proveedor_nombre, proveedor_ubicacion,
-                    receptor_rif, receptor_nombre, receptor_ubicacion,
-                    subtotal, descuento, iva_porcentaje, impuesto, total,
-                    datos_adicionales
-                ) VALUES (
-                    :num, :fecha, :moneda,
-                    :rif, :nombre, :ubic,
-                    :rec_rif, :rec_nombre, :rec_ubic,
-                    :sub, :desc, :iva_pct, :imp, :tot,
-                    :datos_json
-                )
-            ");
-            $stmt->execute([
-                ':num'        => $numFactura,
-                ':fecha'      => $fechaEmision,
-                ':moneda'     => $moneda,
-                ':rif'        => $rifProveedor,
-                ':nombre'     => $nombreProv,
-                ':ubic'       => $ubicacionProv,
-                ':rec_rif'    => $rifReceptor,
-                ':rec_nombre' => $nombreRecep,
-                ':rec_ubic'   => $ubicacionRecep,
-                ':sub'        => $subtotal,
-                ':desc'       => $descuento,
-                ':iva_pct'    => $ivaPorcentaje,
-                ':imp'        => $iva,
-                ':tot'        => $total,
-                ':datos_json' => json_encode($datosAdicionales, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+        // 0. Proteccoón  contra XXE 
+        if (preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $contenidoXml) === 1) {
+            return $this->respuestaError([
+                'Documento rechazado por seguridad: no se permiten declaraciones DOCTYPE ni ENTITY.'
             ]);
+        }
 
-            $facturaId = (int)$this->pdo->lastInsertId();
+        $errores = [];
 
-            $stmtDetalle = $this->pdo->prepare("
-                INSERT INTO factura_detalles (
-                    factura_id, codigo_producto, nombre_producto, descripcion,
-                    cantidad, precio_unitario, total_linea, atributos_extra
-                ) VALUES (
-                    :fid, :cod, :nom_prod, :desc,
-                    :cant, :precio, :tot, :attrs
-                )
-            ");
+        //  Validacion XML + XSD (LIBXML_NONET bloquea acceso a red externa)
+        $previoErrores = libxml_use_internal_errors(true);
+        libxml_clear_errors();
 
-            foreach ($itemsArray as $item) {
-                $descCombinada = $item['descripcion'] !== null
-                    ? $item['nombre_producto'] . ' (' . $item['descripcion'] . ')'
-                    : $item['nombre_producto'];
+        $dom = new DOMDocument('1.0', 'UTF-8');
+        $dom->resolveExternals = false;
+        $dom->substituteEntities = false;
 
-                $atributosExtra = [
-                    'tiene_descripcion_adicional' => $item['descripcion'] !== null,
-                    'descripcion_adicional'       => $item['descripcion'],
-                ];
+        $cargado = $dom->loadXML($contenidoXml, LIBXML_NONET | LIBXML_NOCDATA);
+        $validoXsd = $cargado ? $dom->schemaValidate($this->rutaXsd) : false;
 
-                $stmtDetalle->execute([
-                    ':fid'      => $facturaId,
-                    ':cod'      => $item['codigo'],
-                    ':nom_prod' => $item['nombre_producto'],
-                    ':desc'     => $descCombinada,
-                    ':cant'     => $item['cantidad'],
-                    ':precio'   => $item['precio_unitario'],
-                    ':tot'      => $item['total_linea'],
-                    ':attrs'    => json_encode($atributosExtra, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
-                ]);
+        if (!$cargado || !$validoXsd) {
+            foreach (libxml_get_errors() as $error) {
+                $errores[] = $this->formatearErrorLibxml($error);
             }
+            libxml_clear_errors();
+            libxml_use_internal_errors($previoErrores);
 
-            // Transformación y exportación a JSON 
-            $estructuraJson = [
-                'id_interno'     => $facturaId,
-                'numero_factura' => $numFactura,
-                'fecha_emision'  => $fechaEmision,
-                'moneda'         => $moneda,
-                'proveedor'      => [
-                    'rif'         => $rifProveedor,
-                    'nombre'      => $nombreProv,
-                    'ubicacion'   => $ubicacionProv,
-                    'descripcion' => $descProveedor,
-                ],
-                'receptor'       => [
-                    'rif'       => $rifReceptor,
-                    'nombre'    => $nombreRecep,
-                    'ubicacion' => $ubicacionRecep,
-                ],
-                'operaciones'    => $itemsArray,
-                'totales'        => [
-                    'subtotal'       => $subtotal,
-                    'descuento'      => $descuento,
-                    'iva_porcentaje' => $ivaPorcentaje,
-                    'iva'            => $iva,
-                    'total'          => $total,
-                ],
-                'firma_electronica' => $firmaElectronica,
-                'exportado_en'      => $exportadoEn,
-            ];
+            return $this->respuestaError($errores ?: ['El XML no cumple con el esquema XSD.']);
+        }
 
-            if (!is_dir($outputJsonDir) && !mkdir($outputJsonDir, 0775, true) && !is_dir($outputJsonDir)) {
-                $this->pdo->rollBack();
-                return ['exito' => false, 'mensaje' => 'No se pudo crear el directorio de salida JSON.'];
-            }
+        libxml_clear_errors();
+        libxml_use_internal_errors($previoErrores);
 
-            $nombreSeguro = preg_replace('/[^A-Za-z0-9._-]/', '_', basename($numFactura));
-            $dirReal = realpath($outputJsonDir);
-            if ($dirReal === false || $nombreSeguro === '' || $nombreSeguro === '.' || $nombreSeguro === '..') {
-                $this->pdo->rollBack();
-                return ['exito' => false, 'mensaje' => 'Ruta de salida inválida para el archivo JSON.'];
-            }
+        $xml = simplexml_import_dom($dom);
+        if (!$xml instanceof SimpleXMLElement) {
+            return $this->respuestaError(['No fue posible interpretar el XML validado.']);
+        }
 
-            $jsonFilePath = $dirReal . DIRECTORY_SEPARATOR . $nombreSeguro . '.json';
-            $jsonContenido = json_encode($estructuraJson, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        // 2. Verificación de seguridad: RIF del receptor debe coincidir con la empresa en .env
+        $rifReceptorXml = strtoupper(trim((string) $xml->receptor->rif));
+        if ($rifReceptorXml !== $this->rifEmpresaReceptora) {
+            return $this->respuestaError([
+                sprintf(
+                    'RIF receptor no autorizado (%s); se esperaba %s.',
+                    $rifReceptorXml,
+                    $this->rifEmpresaReceptora
+                ),
+            ]);
+        }
 
-            if (file_put_contents($jsonFilePath, $jsonContenido) === false) {
-                $this->pdo->rollBack();
-                return ['exito' => false, 'mensaje' => 'No se pudo escribir el archivo JSON exportado.'];
-            }
+        // 3. Transformación XML -> Array estructurado
+        $documento = $this->xmlAArray($xml);
 
-            $this->pdo->commit();
+        // 4. Validaciones de negocio, firma obligatoria y consistencia aritmética
+        $erroresNegocio = $this->validarReglasNegocio($documento);
+        if (!empty($erroresNegocio)) {
+            return $this->respuestaError($erroresNegocio, $documento);
+        }
 
-            return [
-                'exito'        => true,
-                'mensaje'      => "Factura $numFactura validada (XSD), registrada en MySQL y exportada a JSON.",
-                'factura_id'   => $facturaId,
-                'archivo_json' => $jsonFilePath,
-                'datos_json'   => $estructuraJson,
-            ];
+        $jsonDocumento = json_encode(
+            $documento,
+            JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR
+        );
+
+        // 5. Persistencia inmutable en MySQL (INSERT puro: rechaza duplicados)
+        try {
+            $this->guardarEnMySQL($documento, $jsonDocumento);
         } catch (PDOException $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
+            $mensaje = $e->getMessage();
+            if ((isset($e->errorInfo[1]) && (int)$e->errorInfo[1] === 1062) || str_contains($mensaje, 'Duplicate entry')) {
+                $mensaje = str_contains($mensaje, 'hash_documento')
+                    ? 'Documento duplicado: ya existe una factura registrada con este hashDocumento.'
+                    : 'Factura duplicada: este proveedor ya registró este número de factura anteriormente.';
+            } else {
+                $mensaje = "Error al guardar en MySQL: {$mensaje}";
             }
-            if ($e->getCode() === '23000') {
-                return [
-                    'exito'   => false,
-                    'mensaje' => "La factura $numFactura ya existe en la base de datos.",
-                ];
-            }
+
             return [
-                'exito'   => false,
-                'mensaje' => 'Error al persistir la factura en base de datos.',
+                'ok' => false,
+                'errores' => [$mensaje],
+                'datos' => $documento,
+                'json_formateado' => $jsonDocumento,
             ];
-        } catch (Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            return [
-                'exito'   => false,
-                'mensaje' => 'Error inesperado durante el procesamiento de la factura.',
-            ];
-        }
-    }
-
-    // Consulta 1 Lista facturas por moneda, firma en JSON o código de producto dentro del JSON 
-     
-    public function listarFacturas(?string $moneda = null, ?bool $soloConFirma = null, ?string $codigoProducto = null): array
-    {
-        $sql = "
-            SELECT
-                id,
-                numero_factura,
-                fecha_emision,
-                moneda,
-                proveedor_rif,
-                proveedor_nombre,
-                subtotal,
-                descuento,
-                iva_porcentaje,
-                impuesto,
-                total,
-                JSON_UNQUOTE(JSON_EXTRACT(datos_adicionales, '$.tiene_firma')) AS tiene_firma,
-                datos_adicionales->>'$.firma_electronica.algoritmo' AS algoritmo_firma,
-                JSON_EXTRACT(datos_adicionales, '$.codigos_productos') AS codigos_productos
-            FROM facturas
-            WHERE 1=1
-        ";
-        $params = [];
-
-        if ($moneda !== null && $moneda !== '') {
-            $sql .= ' AND moneda = :moneda';
-            $params[':moneda'] = $moneda;
-        }
-
-        if ($soloConFirma === true) {
-            $sql .= " AND JSON_EXTRACT(datos_adicionales, '$.tiene_firma') = true";
-        } elseif ($soloConFirma === false) {
-            $sql .= " AND (JSON_EXTRACT(datos_adicionales, '$.tiene_firma') = false OR datos_adicionales IS NULL)";
-        }
-
-        if ($codigoProducto !== null && $codigoProducto !== '') {
-            $sql .= " AND JSON_CONTAINS(datos_adicionales, JSON_QUOTE(:codigo_prod), '$.codigos_productos')";
-            $params[':codigo_prod'] = $codigoProducto;
-        }
-
-        $sql .= ' ORDER BY id DESC';
-
-        $stmt = $this->pdo->prepare($sql);
-        $stmt->execute($params);
-        return $stmt->fetchAll();
-    }
-
-    // Consulta 2 Obtiene lo importante de una factura y todas sus detalles
-     
-    public function obtenerDetalleFactura(int $facturaId): ?array
-    {
-        $stmt = $this->pdo->prepare('SELECT * FROM facturas WHERE id = :id LIMIT 1');
-        $stmt->execute([':id' => $facturaId]);
-        $cabecera = $stmt->fetch();
-
-        if ($cabecera === false) {
-            return null;
-        }
-
-        $stmtDet = $this->pdo->prepare("
-            SELECT id, codigo_producto, nombre_producto, descripcion, cantidad, precio_unitario, total_linea, atributos_extra
-            FROM factura_detalles
-            WHERE factura_id = :fid
-            ORDER BY id ASC
-        ");
-        $stmtDet->execute([':fid' => $facturaId]);
-        $detalles = $stmtDet->fetchAll();
-
-        $cabecera['datos_adicionales_decodificados'] = !empty($cabecera['datos_adicionales'])
-            ? json_decode((string)$cabecera['datos_adicionales'], true)
-            : null;
-
-        foreach ($detalles as &$det) {
-            $det['atributos_extra_decodificados'] = !empty($det['atributos_extra'])
-                ? json_decode((string)$det['atributos_extra'], true)
-                : null;
         }
 
         return [
-            'factura'  => $cabecera,
-            'detalles' => $detalles,
+            'ok' => true,
+            'errores' => [],
+            'datos' => $documento,
+            'json_formateado' => $jsonDocumento,
         ];
     }
 
-    // Consulta 3 Totales facturados por proveedor y moneda.
-     
-    public function resumenPorProveedor(): array
+    
+
+    
+    private function xmlAArray(SimpleXMLElement $xml): array
     {
-        $stmt = $this->pdo->query("
-            SELECT
-                proveedor_rif,
-                proveedor_nombre,
-                moneda,
-                COUNT(*) AS total_facturas,
-                SUM(subtotal) AS total_subtotal,
-                SUM(descuento) AS total_descuento,
-                SUM(impuesto) AS total_iva,
-                SUM(total) AS total_facturado
-            FROM facturas
-            GROUP BY proveedor_rif, proveedor_nombre, moneda
-            ORDER BY total_facturado DESC
-        ");
-        return $stmt->fetchAll();
+        $operaciones = [];
+        foreach ($xml->operaciones->operacion as $op) {
+            $descOp = isset($op->descripcion) ? trim((string) $op->descripcion) : '';
+            $operaciones[] = [
+                'codigo'         => trim((string) $op->codigo),
+                'nombreProducto' => trim((string) $op->nombreProducto),
+                'cantidad'       => (int) $op->cantidad,
+                'descripcion'    => $descOp !== '' ? $descOp : null,
+                'precioUnidad'   => round((float) $op->precioUnidad, 2),
+                'totalLinea'     => round((float) $op->totalLinea, 2),
+            ];
+        }
+
+        $descProveedor = isset($xml->proveedor->descripcion) ? trim((string) $xml->proveedor->descripcion) : '';
+        $descuento = isset($xml->totales->descuento) ? round((float) $xml->totales->descuento, 2) : 0.0;
+
+        return [
+            'metadatos' => [
+                'numeroDeFactura' => trim((string) $xml->metadatos->numeroDeFactura),
+                'fechaDeEmision'  => trim((string) $xml->metadatos->fechaDeEmision),
+                'moneda'          => strtoupper(trim((string) $xml->metadatos->moneda)),
+            ],
+            'proveedor' => [
+                'nombre'      => trim((string) $xml->proveedor->nombre),
+                'ubicacion'   => trim((string) $xml->proveedor->ubicacion),
+                'rif'         => strtoupper(trim((string) $xml->proveedor->rif)),
+                'descripcion' => $descProveedor !== '' ? $descProveedor : null,
+            ],
+            'receptor' => [
+                'nombre'    => trim((string) $xml->receptor->nombre),
+                'rif'       => strtoupper(trim((string) $xml->receptor->rif)),
+                'ubicacion' => trim((string) $xml->receptor->ubicacion),
+            ],
+            'operaciones' => $operaciones,
+            'totales' => [
+                'subtotal'      => round((float) $xml->totales->subtotal, 2),
+                'descuento'     => $descuento,
+                'ivaPorcentaje' => round((float) $xml->totales->ivaPorcentaje, 2),
+                'iva'           => round((float) $xml->totales->iva, 2),
+                'total'         => round((float) $xml->totales->total, 2),
+            ],
+            'firmaElectronica' => [
+                'algoritmo'     => trim((string) $xml->firmaElectronica->algoritmo),
+                'hashDocumento' => strtolower(trim((string) $xml->firmaElectronica->hashDocumento)),
+                'selloDigital'  => trim((string) $xml->firmaElectronica->selloDigital),
+                'firmadoPor'    => trim((string) $xml->firmaElectronica->firmadoPor),
+                'fechaFirma'    => trim((string) $xml->firmaElectronica->fechaFirma),
+            ],
+        ];
     }
 
-    // Consulta 4 Busca facturas por firma o descripción de proveedor dentro del JSON.
-     
-    public function buscarPorMetadataJson(?string $algoritmoFirma = null, ?string $textoProveedorDesc = null): array
+
+    /**
+     * Valida firma electronica obligatoria (SHA-256) y coherencia matematica de totales.
+
+     */
+    private function validarReglasNegocio(array $doc): array
     {
-        $sql = "
-            SELECT
-                id,
-                numero_factura,
-                fecha_emision,
-                moneda,
-                proveedor_nombre,
-                total,
-                datos_adicionales->>'$.proveedor_descripcion' AS proveedor_descripcion,
-                datos_adicionales->>'$.firma_electronica.algoritmo' AS algoritmo_firma,
-                datos_adicionales->>'$.firma_electronica.firmado_por' AS firmado_por
-            FROM facturas
-            WHERE datos_adicionales IS NOT NULL
-        ";
-        $params = [];
+        $errores = [];
 
-        if ($algoritmoFirma !== null && $algoritmoFirma !== '') {
-            $sql .= " AND datos_adicionales->>'$.firma_electronica.algoritmo' = :algoritmo";
-            $params[':algoritmo'] = $algoritmoFirma;
+        // 1. Validar firma electronica y hash SHA-256 obligatorio
+        $firma = $doc['firmaElectronica'];
+        if (preg_match('/^[a-f0-9]{64}$/', $firma['hashDocumento']) !== 1) {
+            $errores[] = 'Firma electrónica inválida: hashDocumento debe ser un hash SHA-256 de 64 caracteres hexadecimales.';
+        }
+    
+        // 2. Validar consistencia aritmetica de lineas y totales
+        $sumaLineas = 0.0;
+        foreach ($doc['operaciones'] as $i => $op) {
+            $esperadoLinea = round($op['cantidad'] * $op['precioUnidad'], 2);
+            if (abs($esperadoLinea - $op['totalLinea']) > 0.01) {
+                $errores[] = sprintf(
+                    'Operación #%d (%s): totalLinea (%.2f) no coincide con cantidad * precioUnidad (%.2f).',
+                    $i + 1,
+                    $op['codigo'],
+                    $op['totalLinea'],
+                    $esperadoLinea
+                );
+            }
+            $sumaLineas = round($sumaLineas + $op['totalLinea'], 2);
         }
 
-        if ($textoProveedorDesc !== null && $textoProveedorDesc !== '') {
-            $sql .= " AND LOWER(COALESCE(datos_adicionales->>'$.proveedor_descripcion', '')) LIKE LOWER(:desc_texto)";
-            $params[':desc_texto'] = '%' . $textoProveedorDesc . '%';
+        $totales = $doc['totales'];
+        if (abs($sumaLineas - $totales['subtotal']) > 0.01) {
+            $errores[] = sprintf('El subtotal (%.2f) no coincide con la suma de operaciones (%.2f).', $totales['subtotal'], $sumaLineas);
         }
 
-        $sql .= ' ORDER BY id DESC';
+        $baseImponible = round($totales['subtotal'] - $totales['descuento'], 2);
+        $ivaEsperado = round($baseImponible * ($totales['ivaPorcentaje'] / 100), 2);
+        if (abs($ivaEsperado - $totales['iva']) > 0.02) {
+            $errores[] = sprintf('El IVA (%.2f) no coincide con %.2f%% sobre %.2f (esperado %.2f).', $totales['iva'], $totales['ivaPorcentaje'], $baseImponible, $ivaEsperado);
+        }
+
+        $totalEsperado = round($baseImponible + $totales['iva'], 2);
+        if (abs($totalEsperado - $totales['total']) > 0.02) {
+            $errores[] = sprintf('El total general (%.2f) no coincide con subtotal - descuento + iva (esperado %.2f).', $totales['total'], $totalEsperado);
+        }
+
+        return $errores;
+    }
+
+   
+    private function guardarEnMySQL(array $doc, string $jsonDocumento): void
+    {
+       
+        $sql = 'INSERT INTO facturas_recibidas (
+                    numero_factura,
+                    rif_proveedor,
+                    fecha_emision,
+                    moneda,
+                    subtotal,
+                    iva,
+                    total_general,
+                    hash_documento,
+                    documento_json
+                ) VALUES (
+                    :numero_factura,
+                    :rif_proveedor,
+                    :fecha_emision,
+                    :moneda,
+                    :subtotal,
+                    :iva,
+                    :total_general,
+                    :hash_documento,
+                    :documento_json
+                )';
 
         $stmt = $this->pdo->prepare($sql);
-        $stmt->execute($params);
+        $stmt->execute([
+            ':numero_factura' => $doc['metadatos']['numeroDeFactura'],
+            ':rif_proveedor'  => $doc['proveedor']['rif'],
+            ':fecha_emision'  => $doc['metadatos']['fechaDeEmision'],
+            ':moneda'         => $doc['metadatos']['moneda'],
+            ':subtotal'       => $doc['totales']['subtotal'],
+            ':iva'            => $doc['totales']['iva'],
+            ':total_general'  => $doc['totales']['total'],
+            ':hash_documento' => $doc['firmaElectronica']['hashDocumento'],
+            ':documento_json' => $jsonDocumento,
+        ]);
+    }
+
+    
+    private function respuestaError(array $errores, ?array $datos = null): array
+    {
+        return [
+            'ok' => false,
+            'errores' => $errores,
+            'datos' => $datos,
+            'json_formateado' => null,
+        ];
+    }
+
+    private function formatearErrorLibxml(LibXMLError $error): string
+    {
+        return sprintf('[Linea %d] %s', $error->line, trim($error->message));
+    }
+
+    // =========================================================================
+    // CONSULTAS PARA REVISIÓN ADMINISTRATIVA / CONTABLE Y EXPORTACIÓN JSON
+    // =========================================================================
+
+    
+    public function listarFacturas(int $limite = 20): array
+    {
+        $sql = "SELECT
+                    numero_factura,
+                    rif_proveedor,
+                    fecha_emision,
+                    moneda,
+                    subtotal,
+                    iva,
+                    total_general,
+                    hash_documento,
+                    fecha_registro,
+                    JSON_UNQUOTE(JSON_EXTRACT(documento_json, '$.proveedor.nombre')) AS proveedor_nombre,
+                    JSON_LENGTH(documento_json, '$.operaciones') AS cantidad_operaciones,
+                    CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(documento_json, '$.totales.descuento')), '0') AS DECIMAL(12,2)) AS descuento
+                FROM facturas_recibidas
+                ORDER BY fecha_registro DESC
+                LIMIT :limite";
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->bindValue(':limite', max(1, $limite), PDO::PARAM_INT);
+        $stmt->execute();
+
         return $stmt->fetchAll();
     }
 
-    // Exportacion de factura 
-    public function exportarFacturaXml(int $facturaId): ?string
+    /**
+     *  Busca facturas que contengan un código dentro de `operaciones` (JSON).
+     
+     */
+    public function buscarPorCodigoOperacion(string $codigoProducto): array
     {
-        $registro = $this->obtenerDetalleFactura($facturaId);
-        if ($registro === null) {
+        $sql = "SELECT
+                    numero_factura,
+                    rif_proveedor,
+                    fecha_emision,
+                    moneda,
+                    total_general,
+                    JSON_UNQUOTE(JSON_EXTRACT(documento_json, '$.proveedor.nombre')) AS proveedor_nombre
+                FROM facturas_recibidas
+                WHERE JSON_CONTAINS(
+                JSON_EXTRACT(documento_json, '$.operaciones'),
+                    JSON_OBJECT('codigo', :codigo)
+                )
+                ORDER BY fecha_emision DESC";
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute([':codigo' => trim($codigoProducto)]);
+
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * Consulta 3: Consulta facturas por RIF del proveedor para revision de un emisor.
+     */
+    public function buscarPorProveedor(string $rifProveedor): array
+    {
+        $sql = "SELECT
+                    numero_factura,
+                    fecha_emision,
+                    moneda,
+                    subtotal,
+                    iva,
+                    total_general,
+                    hash_documento,
+                    JSON_UNQUOTE(JSON_EXTRACT(documento_json, '$.proveedor.nombre')) AS proveedor_nombre
+                FROM facturas_recibidas
+                WHERE rif_proveedor = :rif
+                ORDER BY fecha_emision DESC";
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute([':rif' => strtoupper(trim($rifProveedor))]);
+
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * Exporta el JSON almacenado de una factura y opcionalmente lo guarda en `output/`.
+     */
+    public function exportarJsonFactura(string $numeroFactura, string $rifProveedor, ?string $carpetaOutput = null): ?string
+    {
+        $sql = 'SELECT documento_json
+                FROM facturas_recibidas
+                WHERE numero_factura = :num AND rif_proveedor = :rif
+                LIMIT 1';
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute([
+            ':num' => trim($numeroFactura),
+            ':rif' => strtoupper(trim($rifProveedor)),
+        ]);
+
+        $fila = $stmt->fetch();
+        if (!$fila || !isset($fila['documento_json'])) {
             return null;
         }
 
-        $f = $registro['factura'];
-        $extras = $registro['datos_adicionales_decodificados'] ?? [];
+        $decoded = json_decode((string) $fila['documento_json'], true, 512, JSON_THROW_ON_ERROR);
+        $jsonBonito = json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 
-        $dom = new DOMDocument('1.0', 'UTF-8');
-        $dom->formatOutput = true;
-
-        $addTextNode = static function (DOMElement $parent, string $name, string $value) use ($dom): void {
-            $el = $dom->createElement($name);
-            $el->appendChild($dom->createTextNode($value));
-            $parent->appendChild($el);
-        };
-
-        $root = $dom->createElement('factura');
-        $dom->appendChild($root);
-
-        $metadatos = $dom->createElement('metadatos');
-        $addTextNode($metadatos, 'numeroDeFactura', (string)$f['numero_factura']);
-        $addTextNode($metadatos, 'fechaDeEmision', (string)$f['fecha_emision']);
-        $addTextNode($metadatos, 'moneda', (string)$f['moneda']);
-        $root->appendChild($metadatos);
-
-        $proveedor = $dom->createElement('proveedor');
-        $addTextNode($proveedor, 'nombre', (string)$f['proveedor_nombre']);
-        $addTextNode($proveedor, 'ubicacion', (string)$f['proveedor_ubicacion']);
-        $addTextNode($proveedor, 'rif', (string)$f['proveedor_rif']);
-        if (!empty($extras['proveedor_descripcion'])) {
-            $addTextNode($proveedor, 'descripcion', (string)$extras['proveedor_descripcion']);
-        }
-        $root->appendChild($proveedor);
-
-        $receptor = $dom->createElement('receptor');
-        $addTextNode($receptor, 'nombre', (string)$f['receptor_nombre']);
-        $addTextNode($receptor, 'rif', (string)$f['receptor_rif']);
-        $addTextNode($receptor, 'ubicacion', (string)$f['receptor_ubicacion']);
-        $root->appendChild($receptor);
-
-        $operaciones = $dom->createElement('operaciones');
-        foreach ($registro['detalles'] as $det) {
-            $op = $dom->createElement('operacion');
-            $addTextNode($op, 'codigo', (string)$det['codigo_producto']);
-            $addTextNode($op, 'nombreProducto', (string)$det['nombre_producto']);
-            $addTextNode($op, 'cantidad', (string)(int)$det['cantidad']);
-
-            $detAttrs = $det['atributos_extra_decodificados'] ?? [];
-            if (!empty($detAttrs['descripcion_adicional'])) {
-                $addTextNode($op, 'descripcion', (string)$detAttrs['descripcion_adicional']);
-            }
-
-            $addTextNode($op, 'precioUnidad', number_format((float)$det['precio_unitario'], 2, '.', ''));
-            $addTextNode($op, 'totalLinea', number_format((float)$det['total_linea'], 2, '.', ''));
-            $operaciones->appendChild($op);
-        }
-        $root->appendChild($operaciones);
-
-        $totales = $dom->createElement('totales');
-        $addTextNode($totales, 'subtotal', number_format((float)$f['subtotal'], 2, '.', ''));
-        $addTextNode($totales, 'descuento', number_format((float)$f['descuento'], 2, '.', ''));
-        $addTextNode($totales, 'ivaPorcentaje', number_format((float)$f['iva_porcentaje'], 2, '.', ''));
-        $addTextNode($totales, 'iva', number_format((float)$f['impuesto'], 2, '.', ''));
-        $addTextNode($totales, 'total', number_format((float)$f['total'], 2, '.', ''));
-        $root->appendChild($totales);
-
-        if (!empty($extras['firma_electronica']) && is_array($extras['firma_electronica'])) {
-            $fe = $extras['firma_electronica'];
-            $firmaNode = $dom->createElement('firmaElectronica');
-            $addTextNode($firmaNode, 'algoritmo', (string)($fe['algoritmo'] ?? ''));
-            $addTextNode($firmaNode, 'hashDocumento', (string)($fe['hash_documento'] ?? ''));
-            $addTextNode($firmaNode, 'selloDigital', (string)($fe['sello_digital'] ?? ''));
-            $addTextNode($firmaNode, 'firmadoPor', (string)($fe['firmado_por'] ?? ''));
-            $addTextNode($firmaNode, 'fechaFirma', (string)($fe['fecha_firma'] ?? ''));
-            $root->appendChild($firmaNode);
+        if ($carpetaOutput !== null && is_dir($carpetaOutput)) {
+            $nombreArchivo = preg_replace('/[^A-Za-z0-9_-]/', '_', "{$numeroFactura}_{$rifProveedor}") . '.json';
+            file_put_contents(rtrim($carpetaOutput, '/\\') . DIRECTORY_SEPARATOR . $nombreArchivo, $jsonBonito);
         }
 
-        return $dom->saveXML() ?: null;
-    }
-
-    private function validarReglasNegocio(
-        string $numFactura,
-        SimpleXMLElement $xml,
-        float $subtotal,
-        float $descuento,
-        float $ivaPorcentaje,
-        float $iva,
-        float $total
-    ): array {
-        $errores = [];
-
-        if (preg_match('/^[A-Za-z0-9._-]+$/', $numFactura) !== 1 || str_contains($numFactura, '..')) {
-            $errores[] = 'numeroDeFactura contiene caracteres no permitidos para identificador seguro (use letras, números, guiones o puntos).';
-        }
-
-        $sumaLineas = 0.0;
-        $idx = 1;
-        foreach ($xml->operaciones->operacion as $op) {
-            $cantidad = (int)$op->cantidad;
-            $precio = round((float)$op->precioUnidad, 2);
-            $linea = round((float)$op->totalLinea, 2);
-            $calculado = round($cantidad * $precio, 2);
-
-            if (abs($calculado - $linea) > 0.01) {
-                $errores[] = sprintf(
-                    'Operación #%d (%s): totalLinea (%.2f) no coincide con cantidad * precioUnidad (%.2f).',
-                    $idx,
-                    trim((string)$op->codigo),
-                    $linea,
-                    $calculado
-                );
-            }
-            $sumaLineas = round($sumaLineas + $linea, 2);
-            $idx++;
-        }
-
-        if (abs($sumaLineas - $subtotal) > 0.01) {
-            $errores[] = sprintf(
-                'El subtotal (%.2f) no coincide con la suma de líneas (%.2f).',
-                $subtotal,
-                $sumaLineas
-            );
-        }
-
-        if ($descuento > $subtotal) {
-            $errores[] = sprintf(
-                'El descuento (%.2f) no puede ser mayor que el subtotal (%.2f).',
-                $descuento,
-                $subtotal
-            );
-        }
-
-        $baseImponible = round($subtotal - $descuento, 2);
-        $ivaEsperado = round($baseImponible * ($ivaPorcentaje / 100), 2);
-        if (abs($ivaEsperado - $iva) > 0.02) {
-            $errores[] = sprintf(
-                'El IVA (%.2f) no coincide con %.2f%% sobre la base imponible %.2f (esperado %.2f).',
-                $iva,
-                $ivaPorcentaje,
-                $baseImponible,
-                $ivaEsperado
-            );
-        }
-
-        $totalEsperado = round($baseImponible + $iva, 2);
-        if (abs($totalEsperado - $total) > 0.02) {
-            $errores[] = sprintf(
-                'El total (%.2f) no coincide con subtotal - descuento + iva (esperado %.2f).',
-                $total,
-                $totalEsperado
-            );
-        }
-
-        return $errores;
-    }
-
-    private function obtenerErroresLibxml(): array
-    {
-        $errores = [];
-        foreach (libxml_get_errors() as $error) {
-            $errores[] = sprintf('Línea %d: %s', $error->line, trim($error->message));
-        }
-        return $errores;
+        return $jsonBonito;
     }
 }

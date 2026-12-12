@@ -1,6 +1,10 @@
 <?php
+declare(strict_types=1);
 
+require_once __DIR__ . '/config/env.php';
 require_once __DIR__ . '/src/FacturaProcessor.php';
+
+use FacturacionB2B\FacturaProcessor;
 
 function e(mixed $valor): string
 {
@@ -10,11 +14,9 @@ function e(mixed $valor): string
 function buildQueryUrl(array $overrides = []): string
 {
     $params = [
-        'moneda'    => $_GET['moneda'] ?? '',
-        'firma'     => $_GET['firma'] ?? '',
-        'codigo'    => $_GET['codigo'] ?? '',
-        'algoritmo' => $_GET['algoritmo'] ?? '',
-        'desc_prov' => $_GET['desc_prov'] ?? '',
+        'rif'    => $_GET['rif'] ?? '',
+        'codigo' => $_GET['codigo'] ?? '',
+        'limite' => $_GET['limite'] ?? '',
     ];
     foreach ($overrides as $k => $v) {
         if ($v === null) {
@@ -27,61 +29,54 @@ function buildQueryUrl(array $overrides = []): string
     return 'index.php' . (!empty($clean) ? '?' . http_build_query($clean) : '');
 }
 
-$xsdPath    = __DIR__ . '/schemas/factura.xsd';
-$outputDir  = __DIR__ . '/output';
-$uploadsDir = __DIR__ . '/output/uploads';
+$rutaXsd             = __DIR__ . '/schemas/factura.xsd';
+$outputDir           = __DIR__ . '/output';
+$uploadsDir          = __DIR__ . '/output/uploads';
+$rifEmpresaReceptora = '';
 
-$resultado           = null;
-$archivoAnalizado    = '';
-$facturasRegistradas = [];
-$resumenProveedores  = [];
-$resultadosJsonMeta  = [];
-$detalleSeleccionado = null;
-$dbActiva            = true;
+$resultado             = null;
+$archivoAnalizado      = '';
+$facturasRegistradas   = [];
+$resultadosPorCodigo   = [];
+$resultadosPorProveedor = [];
+$detalleSeleccionado   = null;
+$dbActiva              = true;
+$errorConexion         = '';
 
-$filtroMoneda    = trim((string)($_GET['moneda'] ?? ''));
-$filtroFirma     = trim((string)($_GET['firma'] ?? ''));
-$filtroCodigo    = trim((string)($_GET['codigo'] ?? ''));
-$filtroAlgoritmo = trim((string)($_GET['algoritmo'] ?? ''));
-$filtroDescProv  = trim((string)($_GET['desc_prov'] ?? ''));
+$filtroRif    = strtoupper(trim((string)($_GET['rif'] ?? '')));
+$filtroCodigo = trim((string)($_GET['codigo'] ?? ''));
+$limite       = max(1, (int)($_GET['limite'] ?? 20));
 
 try {
-    $processor = new FacturaProcessor($xsdPath);
+    cargarEnv(__DIR__ . '/config/.env');
+    $rifEmpresaReceptora = (string)($_ENV['RIF_EMPRESA_RECEPTORA'] ?? '');
 
-    // Descarga en XML o JSON
-    if (isset($_GET['descargar_xml'])) {
-        $idXml = (int)$_GET['descargar_xml'];
-        if ($idXml > 0) {
-            $xmlExportado = $processor->exportarFacturaXml($idXml);
-            if ($xmlExportado !== null) {
-                header('Content-Type: application/xml; charset=utf-8');
-                header('Content-Disposition: attachment; filename="factura_' . $idXml . '.xml"');
-                echo $xmlExportado;
+    $pdo       = FacturaProcessor::crearConexionMySQL();
+    $processor = new FacturaProcessor($pdo, $rutaXsd, $rifEmpresaReceptora);
+
+    // 1. Descarga  de JSON estandarizado por clave compuesta (numero_factura + rif_proveedor)
+    if (isset($_GET['descargar_json'], $_GET['rif_prov'])) {
+        $numFactura = trim((string)$_GET['descargar_json']);
+        $rifProv    = strtoupper(trim((string)$_GET['rif_prov']));
+
+        if ($numFactura !== '' && $rifProv !== '') {
+            if (!is_dir($outputDir)) {
+                mkdir($outputDir, 0775, true);
+            }
+            $jsonExportado = $processor->exportarJsonFactura($numFactura, $rifProv, $outputDir);
+            if ($jsonExportado !== null) {
+                $nombreSeguro = preg_replace('/[^A-Za-z0-9_-]/', '_', "{$numFactura}_{$rifProv}") . '.json';
+                header('Content-Type: application/json; charset=utf-8');
+                header('Content-Disposition: attachment; filename="' . $nombreSeguro . '"');
+                echo $jsonExportado;
                 exit;
             }
         }
         http_response_code(404);
-        exit('Factura no encontrada para exportación XML.');
+        exit('Factura no encontrada para exportación JSON.');
     }
 
-    if (isset($_GET['descargar_json'])) {
-        $numSeguro = basename((string)$_GET['descargar_json']);
-        if (preg_match('/^[A-Za-z0-9._-]+$/', $numSeguro) === 1 && !str_contains($numSeguro, '..')) {
-            $dirReal = realpath($outputDir);
-            if ($dirReal !== false) {
-                $rutaJson = $dirReal . DIRECTORY_SEPARATOR . $numSeguro . '.json';
-                if (is_file($rutaJson)) {
-                    header('Content-Type: application/json; charset=utf-8');
-                    header('Content-Disposition: attachment; filename="' . $numSeguro . '.json"');
-                    readfile($rutaJson);
-                    exit;
-                }
-            }
-        }
-        http_response_code(404);
-        exit('Archivo JSON no encontrado.');
-    }
-
+    // 2. Procesamiento de archivo XML (Presets o Upload)
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $presets = [
             'valida'        => __DIR__ . '/data/factura_valida.xml',
@@ -92,21 +87,41 @@ try {
             'xxe'           => __DIR__ . '/data/factura_xxe_invalida.xml',
         ];
 
-        if (!empty($_POST['prueba_preset']) && isset($presets[$_POST['prueba_preset']])) {
-            $archivoAnalizado = $presets[$_POST['prueba_preset']];
-            $resultado = $processor->procesar($archivoAnalizado, $outputDir);
+        if (!empty($_POST['prueba_preset']) && isset($presets[(string)$_POST['prueba_preset']])) {
+            $archivoAnalizado = $presets[(string)$_POST['prueba_preset']];
+            $resultado = $processor->procesarArchivoXml($archivoAnalizado);
         } elseif (isset($_FILES['archivo_xml'])) {
             $file = $_FILES['archivo_xml'];
             if ((int)$file['error'] === UPLOAD_ERR_NO_FILE) {
-                $resultado = ['exito' => false, 'mensaje' => 'Seleccione un archivo XML antes de procesar.'];
+                $resultado = [
+                    'ok' => false,
+                    'errores' => ['Seleccione un archivo XML antes de procesar.'],
+                    'datos' => null,
+                    'json_formateado' => null,
+                ];
             } elseif ((int)$file['error'] !== UPLOAD_ERR_OK) {
-                $resultado = ['exito' => false, 'mensaje' => 'Error al subir el archivo XML.'];
+                $resultado = [
+                    'ok' => false,
+                    'errores' => ['Error al subir el archivo XML al servidor.'],
+                    'datos' => null,
+                    'json_formateado' => null,
+                ];
             } elseif ((int)$file['size'] <= 0 || (int)$file['size'] > 2097152) {
-                $resultado = ['exito' => false, 'mensaje' => 'El archivo debe pesar entre 1 byte y 2 MB.'];
+                $resultado = [
+                    'ok' => false,
+                    'errores' => ['El archivo debe pesar entre 1 byte y 2 MB.'],
+                    'datos' => null,
+                    'json_formateado' => null,
+                ];
             } else {
                 $ext = strtolower(pathinfo((string)$file['name'], PATHINFO_EXTENSION));
                 if ($ext !== 'xml') {
-                    $resultado = ['exito' => false, 'mensaje' => 'Solo se permiten archivos con extensión .xml.'];
+                    $resultado = [
+                        'ok' => false,
+                        'errores' => ['Solo se permiten archivos con extensión .xml.'],
+                        'datos' => null,
+                        'json_formateado' => null,
+                    ];
                 } else {
                     if (!is_dir($uploadsDir)) {
                         mkdir($uploadsDir, 0775, true);
@@ -116,45 +131,60 @@ try {
 
                     if (move_uploaded_file($file['tmp_name'], $destino)) {
                         $archivoAnalizado = $nombreSeguro;
-                        $resultado = $processor->procesar($destino, $outputDir);
+                        $resultado = $processor->procesarArchivoXml($destino);
+                        // Si la factura NO fue valida, elimina el XML subido del servidor
+                        if (empty($resultado['ok']) && is_file($destino)) {
+                          unlink($destino);
+                        }
                     } else {
-                        $resultado = ['exito' => false, 'mensaje' => 'No se pudo almacenar temporalmente el archivo subido.'];
+                        $resultado = [
+                            'ok' => false,
+                            'errores' => ['No se pudo almacenar temporalmente el archivo subido.'],
+                            'datos' => null,
+                            'json_formateado' => null,
+                        ];
                     }
                 }
             }
         }
     }
 
-    // Consultas en MySQL 
-    $firmaBool = null;
-    if ($filtroFirma === '1') {
-        $firmaBool = true;
-    } elseif ($filtroFirma === '0') {
-        $firmaBool = false;
+    // 3. Consultas en MySQL (facturas_recibidas)
+    $facturasRegistradas = $processor->listarFacturas($limite);
+
+    if ($filtroCodigo !== '') {
+        $resultadosPorCodigo = $processor->buscarPorCodigoOperacion($filtroCodigo);
     }
 
-    $facturasRegistradas = $processor->listarFacturas(
-        $filtroMoneda !== '' ? $filtroMoneda : null,
-        $firmaBool,
-        $filtroCodigo !== '' ? $filtroCodigo : null
-    );
+    if ($filtroRif !== '') {
+        $resultadosPorProveedor = $processor->buscarPorProveedor($filtroRif);
+    }
 
-    $resumenProveedores = $processor->resumenPorProveedor();
-
-    $resultadosJsonMeta = $processor->buscarPorMetadataJson(
-        $filtroAlgoritmo !== '' ? $filtroAlgoritmo : null,
-        $filtroDescProv !== '' ? $filtroDescProv : null
-    );
-
-    if (isset($_GET['ver_detalle'])) {
-        $idDetalle = (int)$_GET['ver_detalle'];
-        if ($idDetalle > 0) {
-            $detalleSeleccionado = $processor->obtenerDetalleFactura($idDetalle);
+    // 4. Inspector de detalle documental (decodifica documento_json de la factura seleccionada)
+    if (isset($_GET['ver_num'], $_GET['ver_rif'])) {
+        $verNum = trim((string)$_GET['ver_num']);
+        $verRif = strtoupper(trim((string)$_GET['ver_rif']));
+        if ($verNum !== '' && $verRif !== '') {
+            $jsonRaw = $processor->exportarJsonFactura($verNum, $verRif);
+            if ($jsonRaw !== null) {
+                $detalleSeleccionado = [
+                    'numero_factura' => $verNum,
+                    'rif_proveedor'  => $verRif,
+                    'json_raw'       => $jsonRaw,
+                    'documento'      => json_decode($jsonRaw, true, 512, JSON_THROW_ON_ERROR),
+                ];
+            }
         }
     }
 } catch (Throwable $e) {
     $dbActiva = false;
-    $resultado = ['exito' => false, 'mensaje' => 'Error interno del sistema al procesar la solicitud.'];
+    $errorConexion = $e->getMessage();
+    $resultado = [
+        'ok' => false,
+        'errores' => ['Error del sistema: ' . $errorConexion],
+        'datos' => null,
+        'json_formateado' => null,
+    ];
 }
 ?>
 <!DOCTYPE html>
@@ -162,7 +192,7 @@ try {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Gestión de Facturas Electrónicas (XML / XSD / JSON / MySQL)</title>
+  <title>Recepción y Validación de Facturas Electrónicas B2B</title>
   <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
   <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
 globalThis.tailwind = globalThis.tailwind || {};
@@ -215,42 +245,6 @@ globalThis.tailwind.config = {
         'light-inverse-primary': '#FFB2BA',
         'light-shadow': '#000000',
         'light-scrim': '#000000',
-        'dark-primary': '#FFB2BA',
-        'dark-on-primary': '#670020',
-        'dark-primary-container': '#9F1239',
-        'dark-on-primary-container': '#FFADB6',
-        'dark-secondary': '#6BD8CB',
-        'dark-on-secondary': '#003732',
-        'dark-secondary-container': '#29A195',
-        'dark-on-secondary-container': '#001D1A',
-        'dark-tertiary': '#8BD5B8',
-        'dark-on-tertiary': '#003829',
-        'dark-tertiary-container': '#005C45',
-        'dark-on-tertiary-container': '#88D2B5',
-        'dark-error': '#FFB4AB',
-        'dark-on-error': '#690005',
-        'dark-error-container': '#93000A',
-        'dark-on-error-container': '#FFDAD6',
-        'dark-background': '#131314',
-        'dark-on-background': '#E4E2E2',
-        'dark-surface': '#131314',
-        'dark-surface-dim': '#131314',
-        'dark-surface-bright': '#393939',
-        'dark-surface-container-lowest': '#0E0E0F',
-        'dark-surface-container-low': '#1B1B1C',
-        'dark-surface-container': '#1F2020',
-        'dark-surface-container-high': '#2A2A2A',
-        'dark-surface-container-highest': '#353535',
-        'dark-on-surface': '#E4E2E2',
-        'dark-surface-variant': '#594143',
-        'dark-on-surface-variant': '#E0BEC1',
-        'dark-outline': '#A8898C',
-        'dark-outline-variant': '#594143',
-        'dark-inverse-surface': '#E4E2E2',
-        'dark-inverse-on-surface': '#303031',
-        'dark-inverse-primary': '#B32446',
-        'dark-shadow': '#000000',
-        'dark-scrim': '#000000',
       },
       borderRadius: {
         'sm': '4px',
@@ -277,8 +271,6 @@ globalThis.tailwind.config = {
         'mono': ['"Geist Mono"', 'monospace'],
       },
       fontSize: {
-        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
-        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
         'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.25px', fontWeight: '700' }],
         'headline-md': ['20px', { lineHeight: '28px', letterSpacing: '-0.15px', fontWeight: '600' }],
         'title-md': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
@@ -286,24 +278,14 @@ globalThis.tailwind.config = {
         'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
         'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
         'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '600' }],
-        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.4px', fontWeight: '600' }],
         'mono-md': ['13px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
         'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
       },
       transitionDuration: {
         'state-change': '120ms',
-        'surface-enter': '200ms',
-        'surface-exit': '140ms',
-      },
-      transitionDelay: {
-        'state-change': '0ms',
-        'surface-enter': '0ms',
-        'surface-exit': '0ms',
       },
       transitionTimingFunction: {
         'state-change': 'ease-out',
-        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
-        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
       },
     },
   },
@@ -311,7 +293,7 @@ globalThis.tailwind.config = {
   </script>
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&amp;family=Geist:wght@400;500;600&amp;family=Manrope:wght@600;700&amp;display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
-  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
 </head>
 <body class="bg-light-surface text-light-on-surface font-body antialiased">
   <div class="min-h-screen flex flex-col">
@@ -324,10 +306,10 @@ globalThis.tailwind.config = {
           </div>
           <div class="flex flex-col gap-gutter-xs">
             <h1 class="font-headline text-headline-lg text-light-on-surface text-balance">
-              Gestión e Intercambio de Facturas Electrónicas
+              Recepción y Validación de Facturas Electrónicas B2B
             </h1>
             <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">
-              Validación XML/XSD con PHP, persistencia híbrida Relacional + JSON en MySQL y exportación estandarizada XML ↔ JSON.
+              Validación XML/XSD, firma electrónica SHA-256, receptor autorizado (<span class="font-mono text-mono-sm"><?= e($rifEmpresaReceptora) ?></span>) y persistencia híbrida en <span class="font-mono text-mono-sm">facturas_recibidas</span>.
             </p>
           </div>
         </div>
@@ -337,15 +319,15 @@ globalThis.tailwind.config = {
             <span class="font-body text-label-md"><?= $dbActiva ? 'MySQL + XSD Activo' : 'Error de Conexión MySQL' ?></span>
           </span>
           <span role="status" class="inline-flex items-center px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high text-light-on-surface">
-            <span class="font-mono text-mono-sm">factura.xsd</span>
+            <span class="font-mono text-mono-sm">factura.xsd · SHA-256</span>
           </span>
         </div>
       </div>
     </header>
 
-    <!-- Main Workbench -->
+    <!-- Main  -->
     <main class="flex-1 max-w-7xl w-full mx-auto px-page-margin py-gutter-xl flex flex-col gap-section">
-      <!-- Zone 1: Upload + Quick Presets -->
+      <!-- Zona 1: -->
       <section aria-label="Carga y validación de comprobantes" class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-stretch">
         <!-- 1. Cargar factura XML de proveedor -->
         <form id="upload-xml-form" method="POST" enctype="multipart/form-data" class="lg:col-span-5 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-lg">
@@ -353,10 +335,10 @@ globalThis.tailwind.config = {
             <header class="flex items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-gutter-xs">
                 <h2 class="font-headline text-title-md text-light-on-surface">
-                 Cargar factura XML de proveedor
+                  1. Recibir factura XML de proveedor
                 </h2>
                 <p class="font-body text-body-sm text-light-on-surface-variant">
-                  Solo archivos <span class="font-mono text-mono-sm">.xml</span> hasta 2 MB.
+                  Archivos <span class="font-mono text-mono-sm">.xml</span> hasta 2 MB con firma electrónica y receptor <span class="font-mono text-mono-sm"><?= e($rifEmpresaReceptora) ?></span>.
                 </p>
               </div>
               <span class="material-symbols-outlined text-light-primary text-headline-md" aria-hidden="true">upload_file</span>
@@ -368,31 +350,31 @@ globalThis.tailwind.config = {
                 Seleccionar archivo XML del equipo
               </span>
               <span class="font-body text-body-sm text-light-on-surface-variant">
-                Se almacenará en el equipo y se transformará a JSON
+                Se validará contra <span class="font-mono text-mono-sm">factura.xsd</span> y se registrará en MySQL
               </span>
               <input id="archivo_xml" name="archivo_xml" type="file" accept=".xml,text/xml" class="sr-only">
             </label>
           </div>
 
           <div class="flex items-center justify-between gap-gutter-md pt-gutter-sm border-t border-light-outline-variant">
-            
+            <span class="font-mono text-mono-sm text-light-on-surface-variant">POST multipart/form-data</span>
             <button id="btn-procesar-xml" type="submit" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-state-change ease-state-change">
               <span class="material-symbols-outlined text-title-md" aria-hidden="true">check_circle</span>
-              <span>Validar y Procesar</span>
+              <span>Validar y Registrar</span>
             </button>
           </div>
         </form>
 
-        <!-- 2. Pruebas rápidas -->
+        <!-- 2. Pruebas rapidas -->
         <article class="lg:col-span-7 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-lg">
           <div class="flex flex-col gap-gutter-md">
             <header class="flex items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-gutter-xs">
                 <h2 class="font-headline text-title-md text-light-on-surface">
-                  Pruebas rápidas de posibles casos
+                  2. Pruebas rápidas (casos válidos, inválidos, límite y seguridad)
                 </h2>
                 <p class="font-body text-body-sm text-light-on-surface-variant">
-                  Ejecute los presets XML de para inspeccionar la respuesta del procesador y la exportación a JSON.
+                  Ejecute documentos de prueba de <span class="font-mono text-mono-sm">/data/</span> para verificar las validaciones XSD, firma SHA-256, receptor y reglas aritméticas.
                 </p>
               </div>
               <span class="material-symbols-outlined text-light-secondary text-headline-md" aria-hidden="true">science</span>
@@ -400,27 +382,27 @@ globalThis.tailwind.config = {
 
             <form method="POST" class="flex flex-col gap-gutter-md">
               <div class="flex flex-col gap-gutter-sm">
-                <span class="font-body text-label-md text-light-on-surface-variant">Presets XML / XSD</span>
+                <span class="font-body text-label-md text-light-on-surface-variant">Escenarios de Prueba XML B2B</span>
                 <div class="flex flex-wrap items-center gap-gutter-sm">
                   <button type="submit" name="prueba_preset" value="valida" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success-container text-on-success-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">task_alt</span>
-                    <span>XML Válido </span>
+                    <span>XML Válido (factura_valida)</span>
                   </button>
                   <button type="submit" name="prueba_preset" value="firmada" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success-container text-on-success-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">verified_user</span>
-                    <span>XML Válido c/ Firma</span>
+                    <span>XML Válido Firmado</span>
                   </button>
                   <button type="submit" name="prueba_preset" value="limite" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-warning-container text-on-warning-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">tune</span>
-                    <span>Caso Límite </span>
+                    <span>Caso Límite</span>
                   </button>
                   <button type="submit" name="prueba_preset" value="invalida" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-light-error-container text-light-on-error-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">error</span>
-                    <span>XML Inválido </span>
+                    <span>XML Inválido (XSD)</span>
                   </button>
                   <button type="submit" name="prueba_preset" value="inconsistente" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-light-error-container text-light-on-error-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">calculate</span>
-                    <span>XML Inconsistente </span>
+                    <span>XML Inconsistente (Totales)</span>
                   </button>
                   <button type="submit" name="prueba_preset" value="xxe" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-light-error-container text-light-on-error-container font-body text-label-md hover:opacity-90 transition-opacity duration-state-change ease-state-change">
                     <span class="material-symbols-outlined text-body-md" aria-hidden="true">shield</span>
@@ -428,33 +410,32 @@ globalThis.tailwind.config = {
                   </button>
                 </div>
               </div>
+
+              <div class="pt-gutter-md border-t border-light-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm text-body-sm text-light-on-surface-variant">
+                <span>Controles activos: <strong class="text-light-on-surface">Anti-XXE</strong> · <strong class="text-light-on-surface">XSD</strong> · <strong class="text-light-on-surface">RIF Receptor</strong> · <strong class="text-light-on-surface">Hash SHA-256</strong> · <strong class="text-light-on-surface">Inmutabilidad PK</strong></span>
+              </div>
             </form>
           </div>
         </article>
       </section>
 
-      <!-- Resultado de Validación y Transformación XML -->
+      <!-- Resultado de Validacion y Transformacion XML -> JSON -->
       <?php if ($resultado !== null): ?>
         <?php
-          $esExito = !empty($resultado['exito']);
-          $jsonExportado = !empty($resultado['datos_json'])
-              ? json_encode($resultado['datos_json'], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)
-              : '';
+          $esExito = !empty($resultado['ok']);
+          $jsonExportado = (string)($resultado['json_formateado'] ?? '');
         ?>
         <section id="validation-result-card" aria-live="polite" class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
           <div class="flex flex-wrap items-center justify-between gap-gutter-md">
             <div class="flex flex-col gap-gutter-xs">
               <h2 class="font-headline text-title-md text-light-on-surface">
-                Resultado de validación y procesamiento XML
+                Resultado de validacion y procesamiento B2B
               </h2>
-              <p class="font-body text-body-sm text-light-on-surface-variant">
-                <?php if ($archivoAnalizado !== ''): ?>
+              <?php if ($archivoAnalizado !== ''): ?>
+                <p class="font-body text-body-sm text-light-on-surface-variant">
                   Archivo evaluado: <span class="font-mono text-mono-sm text-light-on-surface"><?= e(basename($archivoAnalizado)) ?></span>
-                <?php endif; ?>
-                <?php if (!empty($resultado['archivo_json'])): ?>
-                  <span> · Exportado: <span class="font-mono text-mono-sm text-light-secondary"><?= e(basename((string)$resultado['archivo_json'])) ?></span></span>
-                <?php endif; ?>
-              </p>
+                </p>
+              <?php endif; ?>
             </div>
             <?php if ($jsonExportado !== ''): ?>
               <button id="btn-toggle-json" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-label-lg hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
@@ -466,7 +447,13 @@ globalThis.tailwind.config = {
 
           <div class="rounded p-gutter-md flex items-center gap-gutter-sm <?= $esExito ? 'bg-success-container text-on-success-container' : 'bg-light-error-container text-light-on-error-container' ?>">
             <span class="material-symbols-outlined text-title-md" aria-hidden="true"><?= $esExito ? 'check_circle' : 'error' ?></span>
-            <span class="font-body text-body-md"><?= e($resultado['mensaje']) ?></span>
+            <span class="font-body text-body-md">
+              <?php if ($esExito && !empty($resultado['datos'])): ?>
+                Factura <strong><?= e($resultado['datos']['metadatos']['numeroDeFactura']) ?></strong> (Proveedor: <?= e($resultado['datos']['proveedor']['rif']) ?>) validada y registrada correctamente en <span class="font-mono text-mono-sm">facturas_recibidas</span>.
+              <?php else: ?>
+                Documento RECHAZADO: no supero los controles de validacion o persistencia.
+              <?php endif; ?>
+            </span>
           </div>
 
           <?php if (!empty($resultado['errores'])): ?>
@@ -480,7 +467,7 @@ globalThis.tailwind.config = {
           <?php if ($jsonExportado !== ''): ?>
             <div id="res-json-container" class="flex flex-col gap-gutter-sm">
               <span class="font-body text-label-md text-light-on-surface-variant">
-                Transformación a JSON estandarizado
+                Documento JSON estandarizado persistido en <span class="font-mono text-mono-sm">documento_json</span>
               </span>
               <pre class="bg-light-inverse-surface text-light-inverse-on-surface font-mono text-mono-sm p-gutter-lg rounded overflow-x-auto"><?= e($jsonExportado) ?></pre>
             </div>
@@ -488,122 +475,100 @@ globalThis.tailwind.config = {
         </section>
       <?php endif; ?>
 
-      <!-- Zone 2: 3. Consultas en MySQL (Relacional + Datos Semiestructurados JSON) -->
+      <!-- Zona 2: Consulta 1 - Listado General de Facturas Recibidas -->
       <section class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
         <header class="flex flex-wrap items-center justify-between gap-gutter-md">
           <div class="flex flex-col gap-gutter-xs">
             <h2 class="font-headline text-headline-md text-light-on-surface">
-              Facturas Registradas
+              3. Consulta 1: Facturas Recibidas en MySQL (Relacional + JSON)
             </h2>
-            
+            <p class="font-body text-body-sm text-light-on-surface-variant">
+              Listado ordenado por fecha de registro combinando columnas relacionales con <span class="font-mono text-mono-sm">documento_json-&gt;&gt;'$.proveedor.nombre'</span> y <span class="font-mono text-mono-sm">JSON_LENGTH</span>.
+            </p>
           </div>
-          <?php $totalFacturas = count($facturasRegistradas); ?>
-          <span class="font-mono text-mono-sm text-light-on-surface-variant">
-            <?= $totalFacturas ?> <?= $totalFacturas === 1 ? 'factura encontrada' : 'facturas encontradas' ?>
-          </span>
+          <div class="flex items-center gap-gutter-md">
+            <form method="GET" action="index.php" class="flex items-center gap-gutter-xs">
+              <?php if ($filtroRif !== ''): ?><input type="hidden" name="rif" value="<?= e($filtroRif) ?>"><?php endif; ?>
+              <?php if ($filtroCodigo !== ''): ?><input type="hidden" name="codigo" value="<?= e($filtroCodigo) ?>"><?php endif; ?>
+              <label for="limite" class="font-body text-label-md text-light-on-surface-variant">Mostrar:</label>
+              <select id="limite" name="limite" onchange="this.form.submit()" class="rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-sm py-gutter-xs font-mono text-mono-sm text-light-on-surface">
+                <option value="10" <?= $limite === 10 ? 'selected' : '' ?>>10</option>
+                <option value="20" <?= $limite === 20 ? 'selected' : '' ?>>20</option>
+                <option value="50" <?= $limite === 50 ? 'selected' : '' ?>>50</option>
+                <option value="100" <?= $limite === 100 ? 'selected' : '' ?>>100</option>
+              </select>
+            </form>
+            <?php $totalFacturas = count($facturasRegistradas); ?>
+            <span class="font-mono text-mono-sm text-light-on-surface-variant">
+              <?= $totalFacturas ?> <?= $totalFacturas === 1 ? 'registro' : 'registros' ?>
+            </span>
+          </div>
         </header>
 
-        <!-- Filtros -->
-        <form method="GET" action="index.php" class="grid grid-cols-1 md:grid-cols-12 gap-gutter-md items-end bg-light-surface-container-low p-gutter-lg rounded border border-light-outline-variant">
-          <?php if ($filtroAlgoritmo !== ''): ?>
-            <input type="hidden" name="algoritmo" value="<?= e($filtroAlgoritmo) ?>">
-          <?php endif; ?>
-          <?php if ($filtroDescProv !== ''): ?>
-            <input type="hidden" name="desc_prov" value="<?= e($filtroDescProv) ?>">
-          <?php endif; ?>
-
-          <label class="md:col-span-3 flex flex-col gap-gutter-xs">
-            <span class="font-body text-label-md text-light-on-surface">Moneda</span>
-            <select name="moneda" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
-              <option value="">Todas</option>
-              <option value="USD" <?= $filtroMoneda === 'USD' ? 'selected' : '' ?>>USD</option>
-              <option value="VES" <?= $filtroMoneda === 'VES' ? 'selected' : '' ?>>VES</option>
-              <option value="EUR" <?= $filtroMoneda === 'EUR' ? 'selected' : '' ?>>EUR</option>
-            </select>
-          </label>
-
-          <label class="md:col-span-3 flex flex-col gap-gutter-xs">
-            <span class="font-body text-label-md text-light-on-surface">Firma Electrónica</span>
-            <select name="firma" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
-              <option value="">Todas</option>
-              <option value="1" <?= $filtroFirma === '1' ? 'selected' : '' ?>>Solo firmadas</option>
-              <option value="0" <?= $filtroFirma === '0' ? 'selected' : '' ?>>Sin firma</option>
-            </select>
-          </label>
-
-          <label class="md:col-span-3 flex flex-col gap-gutter-xs">
-            <span class="font-body text-label-md text-light-on-surface">Código de Producto </span>
-            <input name="codigo" type="text" value="<?= e($filtroCodigo) ?>" placeholder="Ej: ELEC-101" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
-          </label>
-
-          <div class="md:col-span-3 flex items-center gap-gutter-sm">
-            <button type="submit" class="flex-1 inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
-              <span>Filtrar</span>
-            </button>
-            <a href="index.php" class="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-label-lg hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
-              <span>Limpiar</span>
-            </a>
-          </div>
-        </form>
-
-        <!-- Tabla de Facturas -->
+        <!-- Tabla Principal de Facturas Recibidas -->
         <div class="w-full overflow-x-auto border border-light-outline-variant rounded-md bg-light-surface-container-lowest">
           <table class="w-full border-collapse text-left">
             <thead class="bg-light-surface-container-low border-b border-light-outline-variant">
               <tr>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">ID</th>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">N° Factura</th>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Fecha</th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">N° Factura </th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Proveedor </th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Emisión</th>
                 <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Moneda</th>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Proveedor</th>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">Desc.</th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">Ítems</th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">Subtotal</th>
                 <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">IVA</th>
                 <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">Total</th>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Firma (JSON)</th>
-                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">Acciones / Intercambio</th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant">Hash SHA-256</th>
+                <th scope="col" class="px-gutter-md py-gutter-md font-body text-label-md text-light-on-surface-variant text-right">Revisión / Exportar</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-light-outline-variant">
               <?php if (empty($facturasRegistradas)): ?>
                 <tr>
                   <td colspan="10" class="px-gutter-md py-gutter-xl text-center font-body text-body-md text-light-on-surface-variant">
-                    No hay facturas que coincidan con los filtros seleccionados.
+                    Aún no hay facturas registradas en <span class="font-mono text-mono-sm">facturas_recibidas</span>.
                   </td>
                 </tr>
               <?php else: ?>
                 <?php foreach ($facturasRegistradas as $f): ?>
                   <?php
-                    $tieneFirma = ($f['tiene_firma'] === 'true' || $f['tiene_firma'] === '1');
-                    $esSeleccionada = ($detalleSeleccionado !== null && (int)$detalleSeleccionado['factura']['id'] === (int)$f['id']);
+                    $esSeleccionada = (
+                        $detalleSeleccionado !== null
+                        && $detalleSeleccionado['numero_factura'] === $f['numero_factura']
+                        && $detalleSeleccionado['rif_proveedor'] === $f['rif_proveedor']
+                    );
                   ?>
                   <tr class="<?= $esSeleccionada ? 'bg-light-surface-container-low' : '' ?> hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
-                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface-variant tabular-nums"><?= e($f['id']) ?></td>
                     <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface font-medium"><?= e($f['numero_factura']) ?></td>
+                    <td class="px-gutter-md py-gutter-md font-body text-body-md text-light-on-surface">
+                      <?= e($f['proveedor_nombre'] ?? '—') ?>
+                      <span class="block font-mono text-mono-sm text-light-on-surface-variant"><?= e($f['rif_proveedor']) ?></span>
+                    </td>
                     <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface-variant tabular-nums"><?= e($f['fecha_emision']) ?></td>
                     <td class="px-gutter-md py-gutter-md">
                       <span class="inline-flex px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high font-mono text-mono-sm text-light-on-surface"><?= e($f['moneda']) ?></span>
                     </td>
-                    <td class="px-gutter-md py-gutter-md font-body text-body-md text-light-on-surface">
-                      <?= e($f['proveedor_nombre']) ?> <span class="font-mono text-mono-sm text-light-on-surface-variant">(<?= e($f['proveedor_rif']) ?>)</span>
+                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-right tabular-nums"><?= (int)($f['cantidad_operaciones'] ?? 0) ?></td>
+                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface-variant text-right tabular-nums"><?= number_format((float)$f['subtotal'], 2) ?>
+                        <?php if ((float)($f['descuento'] ?? 0) > 0): ?>
+                          <span class="block mt-0.5 inline-flex items-center px-1.5 py-0.5 rounded-sm bg-success-container text-on-success-container font-mono text-mono-sm">
+                            Desc: -<?= number_format((float)$f['descuento'], 2) ?>
+                          </span>
+                        <?php endif; ?>                
                     </td>
-                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface-variant text-right tabular-nums"><?= number_format((float)$f['descuento'], 2) ?></td>
-                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface-variant text-right tabular-nums"><?= number_format((float)$f['impuesto'], 2) ?></td>
-                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface font-medium text-right tabular-nums"><?= number_format((float)$f['total'], 2) ?></td>
+
+                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface-variant text-right tabular-nums"><?= number_format((float)$f['iva'], 2) ?></td>
+                    <td class="px-gutter-md py-gutter-md font-mono text-mono-md text-light-on-surface font-medium text-right tabular-nums"><?= number_format((float)$f['total_general'], 2) ?></td>
                     <td class="px-gutter-md py-gutter-md">
-                      <?php if ($tieneFirma): ?>
-                        <span class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-success-container text-on-success-container font-body text-label-md">
-                          <span class="material-symbols-outlined text-body-sm" aria-hidden="true">verified</span>
-                          <span><?= e($f['algoritmo_firma'] ?: 'Firmada') ?></span>
-                        </span>
-                      <?php else: ?>
-                        <span class="inline-flex items-center px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high text-light-on-surface-variant font-body text-label-md">No</span>
-                      <?php endif; ?>
+                      <span title="<?= e($f['hash_documento']) ?>" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-success-container text-on-success-container font-mono text-mono-sm">
+                        <span class="material-symbols-outlined text-body-sm" aria-hidden="true">verified</span>
+                        <span><?= e(substr((string)$f['hash_documento'], 0, 10)) ?>…</span>
+                      </span>
                     </td>
                     <td class="px-gutter-md py-gutter-md text-right">
                       <div class="inline-flex items-center gap-gutter-xs">
-                        <a href="<?= e(buildQueryUrl(['ver_detalle' => (int)$f['id']])) ?>#detalle-panel" class="px-gutter-sm py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-md hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">Detalle</a>
-                        <a href="?descargar_json=<?= urlencode((string)$f['numero_factura']) ?>" class="px-gutter-sm py-gutter-xs rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-label-md hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">JSON</a>
-                        <a href="?descargar_xml=<?= (int)$f['id'] ?>" class="px-gutter-sm py-gutter-xs rounded bg-light-secondary text-light-on-secondary font-body text-label-md hover:bg-light-tertiary-container transition-colors duration-state-change ease-state-change">XML</a>
+                        <a href="<?= e(buildQueryUrl(['ver_num' => $f['numero_factura'], 'ver_rif' => $f['rif_proveedor']])) ?>#detalle-panel" class="px-gutter-sm py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-md hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">Inspeccionar</a>
+                        <a href="?descargar_json=<?= urlencode((string)$f['numero_factura']) ?>&amp;rif_prov=<?= urlencode((string)$f['rif_proveedor']) ?>" class="px-gutter-sm py-gutter-xs rounded bg-light-secondary text-light-on-secondary font-body text-label-md hover:bg-light-tertiary-container transition-colors duration-state-change ease-state-change">Exportar JSON</a>
                       </div>
                     </td>
                   </tr>
@@ -613,67 +578,47 @@ globalThis.tailwind.config = {
           </table>
         </div>
 
-        <!-- Inline Detail Inspector (JOIN + JSON decodificado) -->
+        <!-- Inspector Documental (documento_json decodificado) -->
         <?php if ($detalleSeleccionado !== null): ?>
-          <?php $fac = $detalleSeleccionado['factura']; ?>
+          <?php $doc = $detalleSeleccionado['documento']; ?>
           <div id="detalle-panel" class="border border-light-outline-variant rounded-md bg-light-surface-container-low p-gutter-xl flex flex-col gap-gutter-lg">
             <div class="flex flex-wrap items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-gutter-xs">
                 <h3 class="font-headline text-title-md text-light-on-surface">
-                  Detalle de Factura <?= e($fac['numero_factura']) ?> 
+                  Inspeccion Documental: Factura <?= e($detalleSeleccionado['numero_factura']) ?> · <?= e($detalleSeleccionado['rif_proveedor']) ?>
                 </h3>
                 <p class="font-body text-body-sm text-light-on-surface-variant">
-                  <strong>Receptor:</strong> <?= e($fac['receptor_nombre']) ?> (<?= e($fac['receptor_rif']) ?>) —
-                  <strong>IVA (<?= number_format((float)$fac['iva_porcentaje'], 2) ?>%):</strong> <?= e($fac['moneda']) ?> <?= number_format((float)$fac['impuesto'], 2) ?>
+                  <strong>Receptor:</strong> <?= e($doc['receptor']['nombre'] ?? '') ?> (<?= e($doc['receptor']['rif'] ?? '') ?>) —
+                  <strong>Firmado por:</strong> <?= e($doc['firmaElectronica']['firmadoPor'] ?? '') ?> (<?= e($doc['firmaElectronica']['algoritmo'] ?? '') ?>)
                 </p>
               </div>
-              <a href="<?= e(buildQueryUrl(['ver_detalle' => null])) ?>" aria-label="Cerrar detalle de factura" class="inline-flex items-center justify-center w-9 h-9 rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface transition-colors duration-state-change ease-state-change">
+              <a href="<?= e(buildQueryUrl(['ver_num' => null, 'ver_rif' => null])) ?>" aria-label="Cerrar inspección documental" class="inline-flex items-center justify-center w-9 h-9 rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface transition-colors duration-state-change ease-state-change">
                 <span class="material-symbols-outlined text-title-md">close</span>
               </a>
             </div>
 
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-md">
-              <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md px-gutter-md py-gutter-sm flex flex-col gap-gutter-xs">
-                <span class="font-body text-label-md text-light-on-surface-variant">Subtotal</span>
-                <span class="font-mono text-mono-md text-light-on-surface tabular-nums"><?= e($fac['moneda']) ?> <?= number_format((float)$fac['subtotal'], 2) ?></span>
-              </div>
-              <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md px-gutter-md py-gutter-sm flex flex-col gap-gutter-xs">
-                <span class="font-body text-label-md text-light-on-surface-variant">Descuento</span>
-                <span class="font-mono text-mono-md text-light-on-surface tabular-nums"><?= e($fac['moneda']) ?> <?= number_format((float)$fac['descuento'], 2) ?></span>
-              </div>
-              <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md px-gutter-md py-gutter-sm flex flex-col gap-gutter-xs">
-                <span class="font-body text-label-md text-light-on-surface-variant">IVA (<?= number_format((float)$fac['iva_porcentaje'], 2) ?>%)</span>
-                <span class="font-mono text-mono-md text-light-on-surface font-medium tabular-nums"><?= e($fac['moneda']) ?> <?= number_format((float)$fac['impuesto'], 2) ?></span>
-              </div>
-              <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md px-gutter-md py-gutter-sm flex flex-col gap-gutter-xs">
-                <span class="font-body text-label-md text-light-on-surface-variant">Total</span>
-                <span class="font-mono text-mono-md text-light-primary font-semibold tabular-nums"><?= e($fac['moneda']) ?> <?= number_format((float)$fac['total'], 2) ?></span>
-              </div>
-            </div>
-
+            <!-- Tabla de operaciones extraidas de documento_json -->
             <div class="w-full overflow-x-auto border border-light-outline-variant rounded-md bg-light-surface-container-lowest">
               <table class="w-full border-collapse text-left">
                 <thead class="bg-light-surface-container border-b border-light-outline-variant">
                   <tr>
                     <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Código</th>
                     <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Producto</th>
-                    <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Descripción combinada</th>
+                    <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Descripción (Opcional)</th>
                     <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Cant.</th>
                     <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">P. Unitario</th>
                     <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Total Línea</th>
-                    <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Atributos JSON</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-light-outline-variant">
-                  <?php foreach ($detalleSeleccionado['detalles'] as $det): ?>
+                  <?php foreach ($doc['operaciones'] ?? [] as $op): ?>
                     <tr>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface"><?= e($det['codigo_producto']) ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-body text-body-sm text-light-on-surface"><?= e($det['nombre_producto']) ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-body text-body-sm text-light-on-surface-variant"><?= e($det['descripcion']) ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= (int)$det['cantidad'] ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$det['precio_unitario'], 2) ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm font-medium text-right tabular-nums"><?= number_format((float)$det['total_linea'], 2) ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-secondary"><?= e($det['atributos_extra']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface"><?= e($op['codigo']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-body text-body-sm text-light-on-surface"><?= e($op['nombreProducto']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-body text-body-sm text-light-on-surface-variant"><?= e($op['descripcion'] ?? '—') ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= (int)$op['cantidad'] ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$op['precioUnidad'], 2) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm font-medium text-right tabular-nums"><?= number_format((float)$op['totalLinea'], 2) ?></td>
                     </tr>
                   <?php endforeach; ?>
                 </tbody>
@@ -682,59 +627,81 @@ globalThis.tailwind.config = {
 
             <div class="flex flex-col gap-gutter-xs">
               <span class="font-body text-label-md text-light-on-surface-variant">
-                Columna JSON 
+                Contenido integro de la columna <span class="font-mono text-mono-sm text-light-on-surface">documento_json</span>
               </span>
-              <pre class="bg-light-inverse-surface text-light-inverse-on-surface font-mono text-mono-sm p-gutter-lg rounded overflow-x-auto"><?= e(json_encode($fac['datos_adicionales_decodificados'], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) ?></pre>
+              <pre class="bg-light-inverse-surface text-light-inverse-on-surface font-mono text-mono-sm p-gutter-lg rounded overflow-x-auto"><?= e($detalleSeleccionado['json_raw']) ?></pre>
             </div>
           </div>
         <?php endif; ?>
       </section>
 
-      <!-- Zone 3: 4. Consulta Agregada + 5. Búsqueda Semiestructurada JSON -->
+      <!-- Zona 3: Consulta 2 (JSON_CONTAINS por codigo) + Consulta 3 (Revision por Proveedor) -->
       <section class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-stretch">
-        <!-- 4. Consulta Agregada por Proveedor y Moneda -->
-        <article class="lg:col-span-7 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
+        <!-- Consulta 2: Busqueda semiestructurada por codigo de producto dentro de operaciones[] -->
+        <article class="lg:col-span-6 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
           <header class="flex flex-col gap-gutter-xs">
             <h2 class="font-headline text-title-md text-light-on-surface">
-              Consulta de Proveedor y Moneda 
+              4. Consulta 2: Busqueda en JSON por Codigo de Operacion (<span class="font-mono text-mono-sm">JSON_CONTAINS</span>)
             </h2>
             <p class="font-body text-body-sm text-light-on-surface-variant">
-              Consolidado de facturación agrupado por RIF, razón social y divisa.
+              Filtra facturas inspeccionando el arreglo semiestructurado <span class="font-mono text-mono-sm">documento_json-&gt;'$.operaciones'</span>.
             </p>
           </header>
+
+          <form method="GET" action="index.php" class="flex flex-wrap items-end gap-gutter-sm">
+            <?php if ($filtroRif !== ''): ?><input type="hidden" name="rif" value="<?= e($filtroRif) ?>"><?php endif; ?>
+            <?php if ($limite !== 20): ?><input type="hidden" name="limite" value="<?= $limite ?>"><?php endif; ?>
+
+            <label class="flex-1 min-w-[200px] flex flex-col gap-gutter-xs">
+              <span class="font-body text-label-md text-light-on-surface">Código de Producto / Servicio</span>
+              <input name="codigo" type="text" value="<?= e($filtroCodigo) ?>" placeholder="Ej: PROD-001" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
+            </label>
+
+            <button type="submit" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">search</span>
+              <span>Buscar</span>
+            </button>
+
+            <?php if ($filtroCodigo !== ''): ?>
+              <a href="<?= e(buildQueryUrl(['codigo' => null])) ?>" class="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-label-lg hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+                <span>Limpiar</span>
+              </a>
+            <?php endif; ?>
+          </form>
 
           <div class="w-full overflow-x-auto border border-light-outline-variant rounded-md bg-light-surface-container-lowest">
             <table class="w-full border-collapse text-left">
               <thead class="bg-light-surface-container-low border-b border-light-outline-variant">
                 <tr>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">RIF Proveedor</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Nombre</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Moneda</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Facturas</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Subtotal</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Descuentos</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">IVA</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Total Facturado</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">N° Factura</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Proveedor</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Emisión</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Total</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-light-outline-variant">
-                <?php if (empty($resumenProveedores)): ?>
+                <?php if ($filtroCodigo === ''): ?>
                   <tr>
-                    <td colspan="8" class="px-gutter-md py-gutter-lg text-center font-body text-body-sm text-light-on-surface-variant">
-                      Sin datos agregados aún.
+                    <td colspan="4" class="px-gutter-md py-gutter-lg text-center font-body text-body-sm text-light-on-surface-variant">
+                      Ingrese un codigo de producto para consultar dentro de <span class="font-mono text-mono-sm">operaciones[]</span>.
+                    </td>
+                  </tr>
+                <?php elseif (empty($resultadosPorCodigo)): ?>
+                  <tr>
+                    <td colspan="4" class="px-gutter-md py-gutter-lg text-center font-body text-body-sm text-light-on-surface-variant">
+                      No se encontraron facturas con el codigo <span class="font-mono text-mono-sm"><?= e($filtroCodigo) ?></span>.
                     </td>
                   </tr>
                 <?php else: ?>
-                  <?php foreach ($resumenProveedores as $row): ?>
+                  <?php foreach ($resultadosPorCodigo as $rc): ?>
                     <tr class="hover:bg-light-surface-container-low">
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm text-light-on-surface"><?= e($row['proveedor_rif']) ?></td>
-                      <td class="px-gutter-md py-gutter-md font-body text-body-sm text-light-on-surface"><?= e($row['proveedor_nombre']) ?></td>
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm text-light-on-surface-variant"><?= e($row['moneda']) ?></td>
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm text-right tabular-nums"><?= (int)$row['total_facturas'] ?></td>
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$row['total_subtotal'], 2) ?></td>
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$row['total_descuento'], 2) ?></td>
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$row['total_iva'], 2) ?></td>
-                      <td class="px-gutter-md py-gutter-md font-mono text-mono-sm font-medium text-right tabular-nums"><?= number_format((float)$row['total_facturado'], 2) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface font-medium"><?= e($rc['numero_factura']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-body text-body-sm text-light-on-surface">
+                        <?= e($rc['proveedor_nombre'] ?? '—') ?>
+                        <span class="block font-mono text-mono-sm text-light-on-surface-variant"><?= e($rc['rif_proveedor']) ?></span>
+                      </td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface-variant tabular-nums"><?= e($rc['fecha_emision']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm font-medium text-right tabular-nums"><?= e($rc['moneda']) ?> <?= number_format((float)$rc['total_general'], 2) ?></td>
                     </tr>
                   <?php endforeach; ?>
                 <?php endif; ?>
@@ -743,52 +710,36 @@ globalThis.tailwind.config = {
           </div>
         </article>
 
-        <!-- Búsqueda Semiestructurada en Metadatos JSON -->
-        <article class="lg:col-span-5 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
+        <!-- Consulta 3: Revisión de facturas por RIF de Proveedor -->
+        <article class="lg:col-span-6 h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
           <header class="flex flex-col gap-gutter-xs">
             <h2 class="font-headline text-title-md text-light-on-surface">
-              Búsqueda en JSON
+              5. Consulta 3: Revisión por RIF de Proveedor
             </h2>
             <p class="font-body text-body-sm text-light-on-surface-variant">
-              Consulta directa sobre claves internas de la columna JSON.
+              Audita todos los comprobantes recibidos de un emisor específico (<span class="font-mono text-mono-sm">WHERE rif_proveedor = :rif</span>).
             </p>
           </header>
 
-          <form method="GET" action="index.php" class="flex flex-col gap-gutter-md">
-            <?php if ($filtroMoneda !== ''): ?>
-              <input type="hidden" name="moneda" value="<?= e($filtroMoneda) ?>">
-            <?php endif; ?>
-            <?php if ($filtroFirma !== ''): ?>
-              <input type="hidden" name="firma" value="<?= e($filtroFirma) ?>">
-            <?php endif; ?>
-            <?php if ($filtroCodigo !== ''): ?>
-              <input type="hidden" name="codigo" value="<?= e($filtroCodigo) ?>">
-            <?php endif; ?>
+          <form method="GET" action="index.php" class="flex flex-wrap items-end gap-gutter-sm">
+            <?php if ($filtroCodigo !== ''): ?><input type="hidden" name="codigo" value="<?= e($filtroCodigo) ?>"><?php endif; ?>
+            <?php if ($limite !== 20): ?><input type="hidden" name="limite" value="<?= $limite ?>"><?php endif; ?>
 
-            <label class="flex flex-col gap-gutter-xs">
-              <span class="font-body text-label-md text-light-on-surface">Busqueda por firma </span>
-              <div class="relative flex items-center">
-                <span class="material-symbols-outlined absolute left-gutter-md text-light-on-surface-variant text-title-md pointer-events-none" aria-hidden="true">key</span>
-                <input name="algoritmo" type="text" value="<?= e($filtroAlgoritmo) ?>" placeholder="Ej: RSA-SHA256" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest pl-10 pr-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
-              </div>
+            <label class="flex-1 min-w-[200px] flex flex-col gap-gutter-xs">
+              <span class="font-body text-label-md text-light-on-surface">RIF del Proveedor</span>
+              <input name="rif" type="text" value="<?= e($filtroRif) ?>" placeholder="Ej: J-30123456-7" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
             </label>
 
-            <label class="flex flex-col gap-gutter-xs">
-              <span class="font-body text-label-md text-light-on-surface">Busqueda por descripción de proveedor </span>
-              <input name="desc_prov" type="text" value="<?= e($filtroDescProv) ?>" placeholder="Ej: electrodomesticos" class="w-full rounded border border-light-outline-variant bg-light-surface-container-lowest px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary">
-            </label>
+            <button type="submit" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">domain_verification</span>
+              <span>Consultar Emisor</span>
+            </button>
 
-            <div class="flex justify-end gap-gutter-sm">
-              <?php if ($filtroAlgoritmo !== '' || $filtroDescProv !== ''): ?>
-                <a href="<?= e(buildQueryUrl(['algoritmo' => null, 'desc_prov' => null])) ?>" class="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-label-lg hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
-                  <span>Limpiar</span>
-                </a>
-              <?php endif; ?>
-              <button type="submit" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
-                <span class="material-symbols-outlined text-title-md" aria-hidden="true">search</span>
-                <span>Buscar en JSON</span>
-              </button>
-            </div>
+            <?php if ($filtroRif !== ''): ?>
+              <a href="<?= e(buildQueryUrl(['rif' => null])) ?>" class="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-label-lg hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+                <span>Limpiar</span>
+              </a>
+            <?php endif; ?>
           </form>
 
           <div class="w-full overflow-x-auto border border-light-outline-variant rounded-md bg-light-surface-container-lowest">
@@ -796,25 +747,33 @@ globalThis.tailwind.config = {
               <thead class="bg-light-surface-container-low border-b border-light-outline-variant">
                 <tr>
                   <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">N° Factura</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Algoritmo</th>
-                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Firmado Por</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">Emisión</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Subtotal</th>
+                  <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">IVA</th>
                   <th scope="col" class="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant text-right">Total</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-light-outline-variant">
-                <?php if (empty($resultadosJsonMeta)): ?>
+                <?php if ($filtroRif === ''): ?>
                   <tr>
-                    <td colspan="4" class="px-gutter-md py-gutter-lg text-center font-body text-body-sm text-light-on-surface-variant">
-                      No se encontraron facturas para los criterios JSON ingresados.
+                    <td colspan="5" class="px-gutter-md py-gutter-lg text-center font-body text-body-sm text-light-on-surface-variant">
+                      Ingrese un RIF de proveedor para auditar sus facturas recibidas.
+                    </td>
+                  </tr>
+                <?php elseif (empty($resultadosPorProveedor)): ?>
+                  <tr>
+                    <td colspan="5" class="px-gutter-md py-gutter-lg text-center font-body text-body-sm text-light-on-surface-variant">
+                      No hay facturas registradas para el RIF <span class="font-mono text-mono-sm"><?= e($filtroRif) ?></span>.
                     </td>
                   </tr>
                 <?php else: ?>
-                  <?php foreach ($resultadosJsonMeta as $jm): ?>
+                  <?php foreach ($resultadosPorProveedor as $rp): ?>
                     <tr class="hover:bg-light-surface-container-low">
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface"><?= e($jm['numero_factura']) ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-secondary"><?= e($jm['algoritmo_firma'] ?: '—') ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-body text-body-sm text-light-on-surface-variant"><?= e($jm['firmado_por'] ?: '—') ?></td>
-                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= e($jm['moneda']) ?> <?= number_format((float)$jm['total'], 2) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface font-medium"><?= e($rp['numero_factura']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-light-on-surface-variant tabular-nums"><?= e($rp['fecha_emision']) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$rp['subtotal'], 2) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm text-right tabular-nums"><?= number_format((float)$rp['iva'], 2) ?></td>
+                      <td class="px-gutter-md py-gutter-sm font-mono text-mono-sm font-medium text-right tabular-nums"><?= e($rp['moneda']) ?> <?= number_format((float)$rp['total_general'], 2) ?></td>
                     </tr>
                   <?php endforeach; ?>
                 <?php endif; ?>
